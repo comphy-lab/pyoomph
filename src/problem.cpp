@@ -1482,10 +1482,31 @@ namespace pyoomph
 
 	// See the class comment in problem.hpp. The dynamic_cast is on the AssemblyHandler, which every
 	// tracker derives from alongside AugmentedSparsityProvider.
+	// Whichever augmented system is installed owns a helper: a C++ tracker through its
+	// AugmentedSparsityProvider mixin, or a Python DofAugmentations. The Python route leaves the
+	// DEFAULT assembly handler in place, so asking only the handler finds nothing there.
+	AugmentedDofDistributionHelper *Problem::augmented_dof_distribution_helper()
+	{
+		AugmentedSparsityProvider *prov = dynamic_cast<AugmentedSparsityProvider *>(this->assembly_handler_pt());
+		if (prov)
+		{
+			AugmentedDofDistributionHelper *h = prov->dof_distribution_helper();
+			if (h) return h;
+		}
+		if (this->active_augmentation) return this->active_augmentation->dof_distribution_helper();
+		return NULL;
+	}
+
+	std::vector<unsigned long> Problem::get_augmented_eqn_table()
+	{
+		AugmentedDofDistributionHelper *h = this->augmented_dof_distribution_helper();
+		if (!h) return std::vector<unsigned long>();
+		return h->global_eqn_table();
+	}
+
 	Problem::BaseDofDistributionScope::BaseDofDistributionScope(Problem *problem)
 	{
-		AugmentedSparsityProvider *prov = dynamic_cast<AugmentedSparsityProvider *>(problem->assembly_handler_pt());
-		if (prov) Helper = prov->dof_distribution_helper();
+		Helper = problem->augmented_dof_distribution_helper();
 		if (Helper) Helper->install_base_distribution();
 	}
 
@@ -1584,6 +1605,142 @@ namespace pyoomph
 	// deflation operator is installed - see get_residual_scale_factor()). A scalar times a row block
 	// is correct on any distribution and needs no communication, which is the whole reason deflation
 	// can ride on the ordinary assembly rather than the custom-assembler pipeline.
+	// Copy a Python-supplied GLOBALLY indexed residual vector into whatever row block the caller
+	// built. Serially, and on a replicated run where the caller handed in an unbuilt vector, the
+	// block is the whole thing and this is the previous loop verbatim.
+	//
+	// The old code copied src.size() entries with residuals[i], which indexes LOCAL rows: under
+	// mpirun that ran off the end of the local storage with nothing to catch it. The symptom was not
+	// a crash at the write but a wrong answer or a corrupted neighbour later.
+	void Problem::copy_custom_residuals_into(const std::vector<double> &src, oomph::DoubleVector &dest, const CustomResJacInformation &info)
+	{
+		if (!dest.built())
+		{
+			// Build it on the distribution the assembler DECLARED, when it declared one. Building
+			// non-distributed here and then validating would refuse every distributed assembler whose
+			// caller handed in an unbuilt vector -- which is what a Newton solve on an augmented
+			// system does -- with a message blaming the assembler for the destination's layout.
+			if (info.has_declared_rows() &&
+				info.declared_nrow_local() != info.declared_nrow_global())
+			{
+				oomph::LinearAlgebraDistribution dist(this->communicator_pt(), info.declared_first_row(),
+													  info.declared_nrow_local(), info.declared_nrow_global());
+				dest.build(&dist, 0.0);
+			}
+			else
+			{
+				const unsigned n_global = info.has_declared_rows() ? info.declared_nrow_global() : src.size();
+				oomph::LinearAlgebraDistribution dist(this->communicator_pt(), n_global, false);
+				dest.build(&dist, 0.0);
+			}
+		}
+		const unsigned nrow_local = dest.nrow_local();
+		const unsigned first_row = dest.first_row();
+		double *v = dest.values_pt();
+		if (info.has_declared_rows())
+		{
+			// The assembler says which rows it built. Check, do not adapt: if it handed back a
+			// different block than the solver asked for, copying some overlap would produce a
+			// plausible wrong answer, and under MPI the mismatch is likely to differ per rank.
+			if (info.declared_nrow_global() != dest.nrow() || info.declared_first_row() != first_row ||
+				info.declared_nrow_local() != nrow_local || src.size() != nrow_local)
+			{
+				throw_runtime_error("The custom assembler built rows [" + std::to_string(info.declared_first_row()) +
+									"," + std::to_string(info.declared_first_row() + info.declared_nrow_local()) +
+									") of " + std::to_string(info.declared_nrow_global()) + " (" + std::to_string(src.size()) +
+									" values), but the vector it has to fill holds rows [" + std::to_string(first_row) + "," +
+									std::to_string(first_row + nrow_local) + ") of " + std::to_string(dest.nrow()) +
+									". The assembler and the linear solver disagree about the row distribution.");
+			}
+			for (unsigned i = 0; i < nrow_local; i++) v[i] = src[i];
+			return;
+		}
+		if (dest.nrow() != src.size())
+		{
+			throw_runtime_error("The custom assembler returned " + std::to_string(src.size()) +
+								" residuals, but the vector it has to fill has " + std::to_string(dest.nrow()) +
+								" global rows. The assembler and the problem disagree about ndof.");
+		}
+		for (unsigned i = 0; i < nrow_local; i++)
+			v[i] = src[first_row + i];
+	}
+
+	// Same for the Jacobian: slice the Python-supplied global CSR down to the caller's row block and
+	// rebase the row starts to it. Column indices are global and stay as they are - that is the
+	// layout oomph's own distributed assembly produces and the one PETSc's MPIAIJ wants.
+	void Problem::build_custom_jacobian(CustomResJacInformation &info, oomph::CRDoubleMatrix &jacobian)
+	{
+		const unsigned n_global = info.has_declared_rows() ? info.declared_nrow_global() : info.residuals.size();
+		// The distribution has to exist before build(ncol,...): that overload writes nrow_local() rows
+		// and takes the count from the distribution, so an unbuilt one makes it write a full row_start
+		// array into a zero-row matrix. Every call out of a Newton solve hands in a matrix oomph has
+		// already distributed; _assemble_residual_jacobian() (Problem.assemble_jacobian() from Python)
+		// passes a fresh CRDoubleMatrix and used to segfault here with a Python assembler installed.
+		if (!jacobian.distribution_built())
+		{
+			// As for the residual above: honour a declared row block instead of imposing a
+			// non-distributed layout and then refusing the assembler for not matching it.
+			if (info.has_declared_rows() && info.declared_nrow_local() != info.declared_nrow_global())
+			{
+				oomph::LinearAlgebraDistribution dist(this->communicator_pt(), info.declared_first_row(),
+													  info.declared_nrow_local(), info.declared_nrow_global());
+				jacobian.build(&dist);
+			}
+			else
+			{
+				oomph::LinearAlgebraDistribution dist(this->communicator_pt(), n_global, false);
+				jacobian.build(&dist);
+			}
+		}
+		const unsigned nrow_local = jacobian.nrow_local();
+		const unsigned first_row = jacobian.first_row();
+		if (info.has_declared_rows())
+		{
+			// Already this rank's block, with global column indices and row starts rebased to it --
+			// exactly what build(ncol,...) wants. Validated, not adapted, for the same reason as the
+			// residual: a block that is not the one the solver asked for must say so.
+			if (info.declared_nrow_global() != jacobian.nrow() || info.declared_first_row() != first_row ||
+				info.declared_nrow_local() != nrow_local || info.Jrow_start.size() != nrow_local + 1)
+			{
+				throw_runtime_error("The custom assembler built Jacobian rows [" + std::to_string(info.declared_first_row()) +
+									"," + std::to_string(info.declared_first_row() + info.declared_nrow_local()) + ") of " +
+									std::to_string(info.declared_nrow_global()) + " with a row-start array of " +
+									std::to_string(info.Jrow_start.size()) + " entries, but the matrix it has to fill holds rows [" +
+									std::to_string(first_row) + "," + std::to_string(first_row + nrow_local) + ") of " +
+									std::to_string(jacobian.nrow()) + ". The assembler and the linear solver disagree about "
+									"the row distribution.");
+			}
+			jacobian.build(n_global, info.Jvals, info.Jcolumn_index, info.Jrow_start);
+			return;
+		}
+		if (info.Jrow_start.size() != n_global + 1)
+		{
+			throw_runtime_error("The custom assembler returned a CSR row-start array of " +
+								std::to_string(info.Jrow_start.size()) + " entries for " +
+								std::to_string(n_global) + " residuals; " + std::to_string(n_global + 1) +
+								" were expected. The Jacobian and the residual describe different systems.");
+		}
+		if (first_row + nrow_local > n_global)
+		{
+			throw_runtime_error("The linear solver asked for rows " + std::to_string(first_row) + ".." +
+								std::to_string(first_row + nrow_local) + " of a system the custom assembler "
+								"built with only " + std::to_string(n_global) + " rows.");
+		}
+		const int offset = info.Jrow_start[first_row];
+		const int nnz_local = info.Jrow_start[first_row + nrow_local] - offset;
+		oomph::Vector<double> values(nnz_local);
+		oomph::Vector<int> column_index(nnz_local);
+		oomph::Vector<int> row_start(nrow_local + 1);
+		for (int k = 0; k < nnz_local; k++)
+		{
+			values[k] = info.Jvals[offset + k];
+			column_index[k] = info.Jcolumn_index[offset + k];
+		}
+		for (unsigned r = 0; r <= nrow_local; r++)
+			row_start[r] = info.Jrow_start[first_row + r] - offset;
+		jacobian.build(n_global, values, column_index, row_start);
+	}
+
 	void Problem::apply_residual_scale_factor(oomph::DoubleVector &residuals)
 	{
 		if (!residual_scale_hook_active) return;
@@ -1996,13 +2153,247 @@ namespace pyoomph
 						if (is_constrained_row)
 						{
 							values[i] = (col == row+first_row) ? 1.0 : 0.0;
-						} else if (dof_set.count(col))
+						} else if (!keep_dirichlet_columns && dof_set.count(col))
 						{
 							values[i] = 0.0;
 						}
 					}
 				}
 			}
+		}
+	}
+
+	static inline void sync_hanging_values_if_parallel(pyoomph::Problem *prob); // defined below, with its reasoning
+
+	// Every rank's (global equation, value) pairs, merged on every rank. For the Dirichlet parameter
+	// derivative, whose pairs are boundary-sized, so the replication costs nothing worth avoiding. A
+	// pair seen by several ranks carries the same value on each (it is a function of the node), so the
+	// merge keeps any one of them.
+	static void allgather_eqn_value_pairs(pyoomph::Problem *prob, std::map<unsigned long, double> &pairs)
+	{
+#ifdef OOMPH_HAS_MPI
+		if (!prob->communicator_pt() || prob->communicator_pt()->nproc() < 2)
+			return;
+		MPI_Comm comm = prob->communicator_pt()->mpi_comm();
+		const int nproc = prob->communicator_pt()->nproc();
+		std::vector<unsigned long> eqns;
+		std::vector<double> vals;
+		for (auto &e : pairs)
+		{
+			eqns.push_back(e.first);
+			vals.push_back(e.second);
+		}
+		int n = (int)eqns.size();
+		std::vector<int> counts(nproc), displs(nproc, 0);
+		MPI_Allgather(&n, 1, MPI_INT, counts.data(), 1, MPI_INT, comm);
+		for (int i = 1; i < nproc; i++)
+			displs[i] = displs[i - 1] + counts[i - 1];
+		const int total = displs[nproc - 1] + counts[nproc - 1];
+		std::vector<unsigned long> all_eqns(total);
+		std::vector<double> all_vals(total);
+		MPI_Allgatherv(eqns.data(), n, MPI_UNSIGNED_LONG, all_eqns.data(), counts.data(), displs.data(), MPI_UNSIGNED_LONG, comm);
+		MPI_Allgatherv(vals.data(), n, MPI_DOUBLE, all_vals.data(), counts.data(), displs.data(), MPI_DOUBLE, comm);
+		pairs.clear();
+		for (int i = 0; i < total; i++)
+			pairs[all_eqns[i]] = all_vals[i];
+#else
+		(void)prob;
+		(void)pairs;
+#endif
+	}
+
+	// A DirichletBC is emitted into ElementalDirichletConditions and never into the residual, so the
+	// residual's own dR/dp is blind to a parameter that sits in one: for a parameter that appears ONLY
+	// there it is an exact zero, with no warning (dev_docs/shape_optimization.md 3.1). The missing part is
+	// the chain rule through the prescribed values U_d = g(p),
+	//
+	//     dR_f/dp = dR_f/dp|_U + J_fd dg/dp ,
+	//
+	// and this collects its second factor from the generated ElementalDirichletConditionsDParameter, by
+	// running each mesh's Dirichlet sweep in collect mode - the same sweep that sets the values, so it
+	// reaches exactly the dofs a condition sets, and the last condition written to a dof wins for the
+	// derivative as it does for the value. Meshes are visited in Problem.setup_pinning's order for that
+	// reason. See dev_docs/dirichlet_parameter_derivative.md.
+	void Problem::get_Dirichlet_parameter_derivative(double *parameter_pt, std::map<unsigned long, double> &by_eqn, bool &any, bool &on_pinned_dofs, bool &unavailable)
+	{
+		by_eqn.clear();
+		DirichletParameterDerivativeCollector c;
+		c.global_param_index = this->resolve_parameter_value_ptr(parameter_pt);
+		for (unsigned nmi = 0; nmi < this->nsub_mesh(); nmi++)
+		{
+			auto *m = dynamic_cast<pyoomph::Mesh *>(this->mesh_pt(nmi));
+			if (!m || !m->nelement())
+				continue;
+			// Mesh::setup_Dirichlet_conditions reads its code from element 0 without a check.
+			if (!dynamic_cast<ODEStorageMesh *>(m) && !dynamic_cast<BulkElementBase *>(m->element_pt(0)))
+				continue;
+			m->collect_Dirichlet_parameter_derivatives(c);
+		}
+		int flags[3] = {0, 0, c.unavailable ? 1 : 0};
+		for (auto &e : c.entries)
+		{
+			if (e.second == 0.0)
+				continue;
+			oomph::Data *d = e.first.first;
+			const unsigned vi = e.first.second;
+			const long eqn = d->eqn_number(vi);
+			if (eqn >= 0)
+			{
+				by_eqn[(unsigned long)eqn] = e.second;
+				flags[0] = 1;
+			}
+			else if (d->is_pinned(vi))
+			{
+				flags[0] = 1;
+				flags[1] = 1;
+			}
+			// Otherwise the value is constrained (hanging, or copied periodic): it follows its masters,
+			// which carry a condition of their own.
+		}
+#ifdef OOMPH_HAS_MPI
+		// These decide whether a Jacobian is assembled and whether to throw, and a rank holding no
+		// prescribed dof of the parameter would otherwise skip a collective its peers enter.
+		if (this->communicator_pt() && this->communicator_pt()->nproc() > 1)
+		{
+			int global_flags[3];
+			MPI_Allreduce(flags, global_flags, 3, MPI_INT, MPI_MAX, this->communicator_pt()->mpi_comm());
+			for (unsigned i = 0; i < 3; i++)
+				flags[i] = global_flags[i];
+		}
+#endif
+		any = flags[0];
+		on_pinned_dofs = flags[1];
+		unavailable = flags[2];
+		// Under --distribute a rank does not necessarily see the condition of every dof it owns: a
+		// boundary condition is swept over the rank's own interface elements, and the bulk element under
+		// an owned boundary node can belong to the neighbour. Measured: two of eleven bottom-boundary
+		// rows of a 2-rank Poisson came out zero. So the map is merged across ranks, which also hands
+		// every rank the columns it needs for J_fd dg/dp.
+		if (any && this->distributed())
+			allgather_eqn_value_pairs(this, by_eqn);
+	}
+
+	void Problem::warn_if_Dirichlet_parameter_derivative_is_lost(double *parameter_pt)
+	{
+		const unsigned pindex = this->resolve_parameter_value_ptr(parameter_pt);
+		// Safe to return before the collective below: the set is only ever filled from agreed flags, so
+		// it is the same on every rank. Saves the sweep on every later dR/dp of a tracker or continuation.
+		if (dirichlet_dparameter_warned.count(pindex))
+			return;
+		std::map<unsigned long, double> by_eqn;
+		bool any, on_pinned, unavailable;
+		this->get_Dirichlet_parameter_derivative(parameter_pt, by_eqn, any, on_pinned, unavailable);
+		if (!on_pinned && !unavailable)
+			return;
+		dirichlet_dparameter_warned.insert(pindex);
+		const std::string name = global_params_by_index[pindex]->get_name();
+		std::ostringstream oss;
+		oss << "pyoomph WARNING: the global parameter '" << name << "' appears in a DirichletBC, and dR/d(" << name
+			<< ") does not contain that dependence. ";
+		if (unavailable)
+			oss << "The condition calls a multi-return callback, which the code generator does not differentiate. ";
+		else if (this->dirichlets_by_removing_from_dof_vector)
+			oss << "The prescribed dofs are removed from the dof vector (apply_Dirichlet_BCs_by_dof_removing=True, the default), "
+				<< "so the coupling of the remaining equations to them is never assembled. ";
+		else
+			oss << "Some of the prescribed dofs are pinned for another reason (e.g. a field without equations), so they "
+				<< "are not unknowns and their coupling is never assembled. ";
+		oss << "For a parameter that appears in nothing but DirichletBCs the derivative is exactly zero. Newton solves and "
+			<< "arclength continuation still converge (the corrector does the work), but tangents, sensitivities, adjoint "
+			<< "gradients and bifurcation tracking in '" << name << "' are wrong. To get the exact derivative, set "
+			<< "apply_Dirichlet_BCs_by_dof_removing=False, or impose the condition weakly with EnforcedDirichlet. "
+			<< "See dev_docs/dirichlet_parameter_derivative.md. (Shown once per parameter.)" << std::endl;
+		// The flags are agreed across ranks, so every rank gets here; one of them is enough to tell.
+		if (!this->communicator_pt() || this->communicator_pt()->my_rank() == 0)
+			std::cout << oss.str() << std::flush;
+	}
+
+	// With dof removal off, the system remove_dirichlets_by_matrix_manipulation produces is the one for
+	//
+	//     R_f(U_f, U_d, p) = 0 ,   R_d = U_d - g(p) = 0 ,
+	//
+	// whose Dirichlet rows are the identity (the residual is zeroed because the values were set before the
+	// solve). Its dR/dp therefore has -dg/dp in the Dirichlet rows, and the free rows need J_fd dg/dp only
+	// if J_fd is not in the matrix the caller solves with: keep_dirichlet_columns leaves it there, so then
+	// J dU/dp = -dR/dp carries it by itself; the default zeroes those columns, so the product has to be
+	// added here, from a raw Jacobian. Exact either way, and matched to whichever matrix get_jacobian hands
+	// out. With dof removal on the prescribed dofs are not unknowns, J_fd is never assembled, and the
+	// most that can be done is to say so.
+	void Problem::add_Dirichlet_parameter_derivative(double *parameter_pt, oomph::DoubleVector &result)
+	{
+		if (this->dirichlets_by_removing_from_dof_vector)
+		{
+			this->warn_if_Dirichlet_parameter_derivative_is_lost(parameter_pt);
+			return;
+		}
+		std::map<unsigned long, double> by_eqn;
+		bool any, on_pinned, unavailable;
+		this->get_Dirichlet_parameter_derivative(parameter_pt, by_eqn, any, on_pinned, unavailable);
+		if (unavailable || on_pinned)
+		{
+			// on_pinned: a prescribed dof that is pinned for another reason, e.g. a field without equations.
+			this->warn_if_Dirichlet_parameter_derivative_is_lost(parameter_pt);
+		}
+		if (!any)
+			return;
+		const std::unordered_set<unsigned long> &dof_set = dirichlet_info.get_global_pinned_equation_set();
+		const long first_row = result.first_row();
+		const long nrow_local = result.nrow_local();
+		for (auto &e : by_eqn)
+		{
+			if (!dof_set.count(e.first))
+				continue;
+			const long local = (long)e.first - first_row;
+			if (local >= 0 && local < nrow_local)
+				result[local] = -e.second;
+		}
+		if (keep_dirichlet_columns)
+			return;
+
+		// J_fd dg/dp from the raw elemental Jacobian. It has to be the residual's Jacobian, not whatever
+		// replace_RJM_by_param_deriv would turn it into, hence the restore guard.
+		struct RestoreReplace
+		{
+			Problem *p;
+			double *v;
+			~RestoreReplace() { p->replace_RJM_by_param_deriv = v; }
+		} restore{this, replace_RJM_by_param_deriv};
+		replace_RJM_by_param_deriv = NULL;
+		sync_hanging_values_if_parallel(this);
+		oomph::DoubleVector raw_residuals;
+		oomph::CRDoubleMatrix J(this->dof_distribution_pt());
+		this->get_jacobian_by_elemental_assembly(raw_residuals, J);
+		// The Jacobian's rows and dR/dp's need not be split the same way under MPI - a replicated run
+		// row-splits the matrix but may hand dR/dp over whole - so the product is formed on J's rows,
+		// keyed by global row, merged, and added to whichever rows result holds here. Only rows that
+		// couple to a prescribed dof are nonzero, so this is boundary-sized as well.
+		const long J_first_row = J.first_row();
+		const double *values = J.value();
+		const int *col_index = J.column_index();
+		const int *row_start = J.row_start();
+		std::map<unsigned long, double> coupling;
+		for (long row = 0; row < (long)J.nrow_local(); row++)
+		{
+			const unsigned long grow = (unsigned long)(row + J_first_row);
+			if (dof_set.count(grow))
+				continue;
+			double sum = 0.0;
+			for (int i = row_start[row]; i < row_start[row + 1]; i++)
+			{
+				auto it = by_eqn.find((unsigned long)col_index[i]);
+				if (it != by_eqn.end() && dof_set.count(it->first))
+					sum += values[i] * it->second;
+			}
+			if (sum != 0.0)
+				coupling[grow] = sum;
+		}
+		if (J.distributed())
+			allgather_eqn_value_pairs(this, coupling);
+		for (auto &c : coupling)
+		{
+			const long local = (long)c.first - first_row;
+			if (local >= 0 && local < nrow_local)
+				result[local] += c.second;
 		}
 	}
 
@@ -2211,24 +2602,22 @@ namespace pyoomph
 				if (this->bifurcation_tracking_mode!="") throw_runtime_error("TODO: Cannot remove dirichlet dofs from the residual vector by matrix manipulation when bifurcation tracking is active, since the user-provided residual vector would still contain contributions from the dirichlet dofs, which would be wrong");
 				this->remove_dirichlets_by_matrix_manipulation(residuals);
 			}
+			// In this mode the "residual" is dR/dp (see _replace_RJM_by_param_deriv), and it is the route
+			// MultiAssembleRequest's tensor cache and user-side adjoint code take, so it needs the same
+			// Dirichlet part as get_derivative_wrt_global_parameter.
+			if (replace_RJM_by_param_deriv)
+				this->add_Dirichlet_parameter_derivative(replace_RJM_by_param_deriv, residuals);
 	apply_residual_scale_factor(residuals);
 		}
 		else
 		{
 			CustomResJacInformation info(false,"");
 			get_custom_residuals_jacobian(&info);
-			if (!residuals.built())
-			{
-				oomph::LinearAlgebraDistribution dist(this->communicator_pt(), info.residuals.size(), false);
-				residuals.build(&dist, 0.0);
-			}
 			if (!this->dirichlets_by_removing_from_dof_vector)
 			{
 				throw_runtime_error("TODO: Cannot use custom residuals when dirichlet conditions are not removed from the dof vector, since the user-provided residual vector would still contain contributions from the dirichlet dofs, which would be wrong");
 			}
-
-			for (unsigned int i = 0; i < info.residuals.size(); i++)
-				residuals[i] = info.residuals[i];
+			copy_custom_residuals_into(info.residuals, residuals, info);
 		}
 	}
 
@@ -2242,12 +2631,11 @@ namespace pyoomph
 			get_derivative_wrt_global_parameter_elemental_assembly(parameter_pt,result);
 			if (!this->dirichlets_by_removing_from_dof_vector)
 			{
-				 //throw_runtime_error("TODO: Cannot remove dirichlet dofs from the derivative by a global parameter by matrix manipulation yet.");
-
-				 //This is of course problematic if the DirichletBC depends on the parameter, but it is also problematic in the case of removing Dirichlets from the dofs
-				 //TODO: However, here, it could be patched by providing a corresponding function to calculate dDirichlet/dparam 
 				 this->remove_dirichlets_by_matrix_manipulation(result);
 			}
+			// The parameter's dependence through the prescribed Dirichlet values, which the elemental
+			// assembly cannot see: exact with dof removal off, a warning with it on.
+			this->add_Dirichlet_parameter_derivative(parameter_pt, result);
 		}
 		else
 		{
@@ -2255,18 +2643,11 @@ namespace pyoomph
 			if (pindex<0) throw_runtime_error("Cannot resolve the double pointer of a global parameter to this problem");			
 			CustomResJacInformation info(false,global_params_by_index[pindex]->get_name());
 			get_custom_residuals_jacobian(&info);
-			if (!result.built())
-			{
-				oomph::LinearAlgebraDistribution dist(this->communicator_pt(), info.residuals.size(), false);
-				result.build(&dist, 0.0);
-			}
 			if (!this->dirichlets_by_removing_from_dof_vector)
 			{
 				 throw_runtime_error("TODO: Cannot remove dirichlet dofs from the derivative by a global parameter by matrix manipulation yet.");
 			}
-
-			for (unsigned int i = 0; i < info.residuals.size(); i++)
-				result[i] = info.residuals[i];
+			copy_custom_residuals_into(info.residuals, result, info);
 		}
 
 	}
@@ -2307,34 +2688,8 @@ namespace pyoomph
 		{
 			CustomResJacInformation info(true,"");
 			get_custom_residuals_jacobian(&info);
-			//       std::cout << "RET FROM PYTH" << std::endl;
-
-			if (!residuals.built())
-			{
-				oomph::LinearAlgebraDistribution dist(this->communicator_pt(), info.residuals.size(), false);
-				residuals.build(&dist, 0.0);
-			}
-			for (unsigned int i = 0; i < info.residuals.size(); i++)
-				residuals[i] = info.residuals[i];
-
-			//       std::cout << "BUILD J  "<< info.residuals.size() << "  " << info.Jcolumn_index.size() << "  " << info.Jrow_start.size() << std::endl;
-			// The distribution has to be set up first, exactly like the residuals above: the build()
-			// overload below writes nrow_local() rows and takes that from the distribution, so an
-			// unbuilt one makes it write a full row_start array into a zero-row matrix. Every call
-			// coming out of a Newton solve hands in a matrix oomph-lib has already distributed, which
-			// is why this went unnoticed; _assemble_residual_jacobian(), i.e. Problem.assemble_jacobian()
-			// from Python, passes a fresh CRDoubleMatrix and segfaulted whenever a Python-side custom
-			// assembler (a CustomBifurcationTracker) was installed. Note the copy loop still writes
-			// info.residuals.size() entries regardless of what the caller's distribution says -- see
-			// dev_docs/mpi_augmented_systems.md B2, which is still open and is why this whole branch
-			// is refused under MPI.
-			if (!jacobian.distribution_built())
-			{
-				oomph::LinearAlgebraDistribution dist(this->communicator_pt(), info.residuals.size(), false);
-				jacobian.build(&dist);
-			}
-			jacobian.build(info.residuals.size(), info.Jvals, info.Jcolumn_index, info.Jrow_start);
-			//       std::cout << "DONE BUILD J" << std::endl;
+			copy_custom_residuals_into(info.residuals, residuals, info);
+			build_custom_jacobian(info, jacobian);
 			if (!this->dirichlets_by_removing_from_dof_vector)
 			{
 				throw_runtime_error("TODO: Cannot remove dirichlet dofs from the jacobian matrix by matrix manipulation when using custom jacobian, since the user-provided jacobian matrix would still contain contributions from the dirichlet dofs, which would be wrong");
@@ -3282,8 +3637,29 @@ namespace pyoomph
 	{
 		if (n_unaugmented_dofs == 0)
 			return;
-		this->GetDofPtr().resize(n_unaugmented_dofs);
-    	this->GetDofDistributionPt()->build(this->communicator_pt(),n_unaugmented_dofs, false);
+		if (this->active_augmentation)
+		{
+			// restore_base_distribution() resizes Dof_pt back and puts the base distribution back the
+			// way it was installed: rebuilt in place when replicated, pointer-swapped when distributed.
+			// The old unconditional build(..., false) here was wrong whenever the base WAS distributed.
+			DofAugmentations *aug = this->active_augmentation;
+			this->active_augmentation = NULL;
+			// reset_assembly_handler_to_default() DELETES the current handler when it is not the
+			// default one (oomph's problem.cc), so this must not delete it as well -- that was a double
+			// free, and it surfaced as a SEGV after an otherwise perfectly converged solve. Forget the
+			// pointer, do not free it.
+			if (this->assembly_handler_pt() == this->python_augmentation_sync_handler)
+			{
+				this->reset_assembly_handler_to_default();
+				this->python_augmentation_sync_handler = NULL;
+			}
+			aug->release_distribution();
+		}
+		else
+		{
+			this->GetDofPtr().resize(n_unaugmented_dofs);
+			this->GetDofDistributionPt()->build(this->communicator_pt(),n_unaugmented_dofs, false);
+		}
     	this->GetSparcseAssembleWithArraysPA().resize(0);
 		n_unaugmented_dofs=0;
 	}
@@ -3326,6 +3702,9 @@ namespace pyoomph
 				throw_runtime_error("Cannot track a bifuraciton in the global parameter " + param + ", since it is not present in the problem");
 			auto *p = global_params_by_name[param];
 			valptr = &(p->value());
+			// The handlers assemble dR/dp element by element, past get_derivative_wrt_global_parameter,
+			// and would also need dJ/dp through the prescribed values. Neither is there.
+			this->warn_if_Dirichlet_parameter_derivative_is_lost(valptr);
 		}
 		else
 		{
@@ -5252,7 +5631,20 @@ namespace pyoomph
 		// mutually exclusive (Problem.set_deflation_operator refuses the combination), so they cannot
 		// both claim this.
 		const bool for_deflation = residual_scale_hook_active;
-		if (!for_condensation && !for_deflation && dof_ordering_blocks.empty()) return;
+		// A Python dof augmentation (DofAugmentations, i.e. the CustomBifurcationTracker family) wants
+		// the same thing deflation does, and for the same reason: the tracker builds its bordered
+		// system on the AUGMENTED DOF layout -- that is where its eigenvector block and its scalar
+		// unknowns live -- and hands it to the solver, which otherwise splits those rows uniformly
+		// instead. Two different partitions of the same rows means the handoff in get_jacobian() has to
+		// redistribute, and a Newton increment coming back is then not comparable to the dof vector
+		// entry by entry.
+		//
+		// This tests n_unaugmented_dofs, which is set ONLY by Problem::add_augmented_dofs(), i.e. only
+		// by the Python route. The C++ trackers of src/bifurcation.cpp enlarge the system through an
+		// oomph AssemblyHandler and never touch it (see get_proven_matrix_symmetry() below), so their
+		// row split is deliberately left exactly as it was.
+		const bool for_augmentation = (n_unaugmented_dofs != 0);
+		if (!for_condensation && !for_deflation && !for_augmentation && dof_ordering_blocks.empty()) return;
 
 		if (Problem_has_been_distributed)
 		{
@@ -5262,11 +5654,15 @@ namespace pyoomph
 			// Unconditionally, NOT gated on Dist_problem_matrix_distribution: oomph's own default for that
 			// enum is Uniform_matrix_distribution (problem.cc, the constructor), not the "Default"
 			// heuristic, so consulting it would simply mean never asking for the dof distribution at all.
-			if (!for_condensation && !for_deflation) return; // a layout has nothing to add here; leave oomph's choice alone
+			if (!for_condensation && !for_deflation && !for_augmentation) return; // a layout has nothing to add here; leave oomph's choice alone
 			dist_pt = new oomph::LinearAlgebraDistribution(this->dof_distribution_pt());
 			return;
 		}
-		// Replicated: deflation alone has no preference (see above), so it must not drag the row split
+		// Replicated: deflation alone has no preference (see above), and neither does an augmentation.
+		// The dof distribution is non-distributed here -- first_row 0 and nrow_local == ndof on every
+		// rank -- so naming it would tell the solver that every rank owns every row, which is not a
+		// claim this hook is for. The tracker produces the whole global system anyway and the handoff
+		// in get_jacobian() slices it to whatever the solver chose. Neither must drag the row split
 		// away from oomph's uniform one just by being switched on.
 		if (!for_condensation && dof_ordering_blocks.empty()) return;
 		const unsigned nproc = Communicator_pt->nproc(), my_rank = Communicator_pt->my_rank();
@@ -7914,13 +8310,60 @@ namespace pyoomph
     	unsigned long el_lo = 0;
     	unsigned long el_hi = n_elements - 1;
 
-#ifdef OOMPH_HAS_MPI    
-		if (!Problem_has_been_distributed)
+#ifdef OOMPH_HAS_MPI
+		if (Communicator_pt && Communicator_pt->nproc() > 1)
 		{
-		if (Communicator_pt->nproc() > 1) throw_runtime_error("This likely does not work in parallel");
-		el_lo = First_el_for_assembly[Communicator_pt->my_rank()];
-		el_hi = Last_el_plus_one_for_assembly[Communicator_pt->my_rank()] - 1;
-		} else throw_runtime_error("This likely does not work in distributed parallel");
+			// MPI, either regime: hand the whole thing to oomph's own distributed assembly rather than
+			// reducing the map-based accumulation below by hand. The reduction is NOT a sum of disjoint
+			// slices -- a base equation on a partition boundary collects contributions from non-halo
+			// elements on SEVERAL ranks, so it needs an off-processor row exchange keyed on who owns
+			// the row. parallel_sparse_assemble() is that, it was made protected and virtual FOR
+			// PYOOMPH for exactly this kind of substitution (src/thirdparty/oomph-lib/include/problem.h),
+			// it already honours sparsity_mask_for_element(), and it already splits the element loop the
+			// right way in both regimes: this rank's First_el_for_assembly slice when replicated, its
+			// own (halo-skipping) elements when distributed.
+			//
+			// The target distribution is over the BASE equations, because that is what this routine
+			// assembles: the installed handler is CustomMultiAssembleHandler, whose eqn_number() returns
+			// the element's own (base) equation number, so nothing it reports can exceed nbase.
+			// parallel_sparse_assemble() takes row ownership from target_dist_pt alone and never reads
+			// the problem's dof distribution, so the augmented one being installed does not matter here.
+			//
+			// Unlike the serial path below, the output is this rank's ROW BLOCK: nnz local, row starts
+			// rebased to it, column indices global. assemble_multiassembly() reports first_row and
+			// nrow_local alongside the data so the caller knows which rows it got.
+			if (!compressed_row_flag)
+			{
+				throw_runtime_error("The base-problem assembly can only be distributed in compressed-ROW "
+									"form; oomph's parallel_sparse_assemble() builds nothing else. Every "
+									"in-tree caller asks for compressed rows.");
+			}
+			const unsigned nbase = this->get_n_unaugmented_dofs();
+			if (nbase == 0) throw_runtime_error("This only works if you have augmented dofs");
+			// The target is the BASE DOF distribution whenever that is itself distributed, NOT a fresh
+			// uniform split of nbase. The two are different partitions of the same rows -- 21/28 against
+			// 24/25 on a 49-dof problem at np=2 -- and the augmented dof layout is built from the dof
+			// one, so blocks on a uniform split would not line up with the system the tracker has to
+			// produce. Getting this wrong is B2's mistake in another place.
+			//
+			// When the base distribution is NOT distributed (a replicated mpirun) it cannot be used as a
+			// target at all: rank_of_global_row() returns 0 for every row of a non-distributed
+			// distribution, so the exchange would pile the whole system onto rank 0 and leave the others
+			// empty. A uniform split is assembled instead and the caller replicates it, which is the
+			// right answer there anyway -- the augmented layout is non-distributed too, so the tracker
+			// wants the whole global system.
+			oomph::LinearAlgebraDistribution *base_dist = NULL;
+			AugmentedDofDistributionHelper *helper = this->augmented_dof_distribution_helper();
+			if (helper && helper->distributed()) base_dist = helper->base_dist_pt();
+			if (base_dist && base_dist->distributed())
+			{
+				this->parallel_sparse_assemble(base_dist, column_or_row_index, row_or_column_start, value, nnz, residuals);
+				return;
+			}
+			oomph::LinearAlgebraDistribution target(this->communicator_pt(), nbase, true);
+			this->parallel_sparse_assemble(&target, column_or_row_index, row_or_column_start, value, nnz, residuals);
+			return;
+		}
 #endif
 
 		unsigned ndof = this->get_n_unaugmented_dofs();
@@ -8260,6 +8703,49 @@ namespace pyoomph
 	// pointers to the augmentation's own storage, or to a global parameter's value()), remembers the
 	// original (unaugmented) dof count in n_unaugmented_dofs, finalizes aug's split_offsets so aug.split()
 	// can later decompose the augmented dof vector, and rebuilds the dof distribution to the new size.
+	// Hooks AssemblyHandler::synchronise(), which oomph calls at the end of
+	// Problem::synchronise_all_dofs -- i.e. after every Newton update -- and does nothing else: every
+	// other method is the base class's, so the assembly behaves exactly as with the default handler.
+	//
+	// It exists because of where the augmented SCALARS live. Under --distribute
+	// AugmentedDofDistributionHelper puts each scalar unknown (a tracker's parameter, Omega, Sigma) on
+	// rank 0 alone, so a Newton update writes the new value into rank 0's Dof_pt and no other rank ever
+	// learns it. The C++ trackers of src/bifurcation.cpp handle this by overriding synchronise() on
+	// their own handler; the Python DofAugmentations route leaves the DEFAULT handler installed and so
+	// had nothing to override, which is why it is this and not a one-line call somewhere.
+	//
+	// The symptom was not a crash. Every rank kept its own value of the bifurcation parameter, so each
+	// assembled a slightly different augmented system, and the Newton converged LINEARLY -- a factor of
+	// about three per step, 6.7e-5 to 2.3e-5 to 7.7e-6 -- where serial and a replicated mpirun converge
+	// quadratically in four steps. Replicated is unaffected because the scalar is pushed on every rank
+	// there and each updates its own copy identically.
+	//
+	// synchronise_all_dofs() is not virtual in oomph, so overriding it was not an option; this is the
+	// hook oomph itself offers, and using it keeps the vendored copy untouched.
+	class PythonAugmentationSyncHandler : public oomph::AssemblyHandler
+	{
+	public:
+		PythonAugmentationSyncHandler(DofAugmentations *aug) : Augmentation(aug) {}
+#ifdef OOMPH_HAS_MPI
+		// Guarded like every other handler's synchronise() (see bifurcation.hpp): the base-class
+		// oomph::AssemblyHandler::synchronise() this overrides is itself inside an OOMPH_HAS_MPI
+		// block (src/thirdparty/oomph-lib/include/assembly_handler.h:165), so without the guard
+		// 'override' does not compile. That is not a corner case - every wheel is built with
+		// PYOOMPH_USE_MPI=OFF, so the unguarded version broke all four platforms in CI while the
+		// MPI-enabled nightly build stayed green.
+		//
+		// Nothing else needs guarding: without MPI there is nothing to broadcast, and the class is
+		// then exactly the no-op handler the installation site below says it is content with.
+		void synchronise() override
+		{
+			if (Augmentation) Augmentation->synchronise_scalars();
+		}
+#endif
+
+	private:
+		DofAugmentations *Augmentation; // not owned; the problem clears this handler first
+	};
+
 	// Only one augmentation may be active at a time (see reset_augmented_dof_vector_to_nonaugmented()).
 	void Problem::add_augmented_dofs(DofAugmentations &aug)
 	{
@@ -8268,33 +8754,78 @@ namespace pyoomph
 			throw_runtime_error("Cannot add augmented dofs to a problem that already has augmented dofs");
 		}
 		this->n_unaugmented_dofs=this->ndof();
+
+		// The same dof bookkeeping the C++ trackers of bifurcation.cpp use, rather than a second
+		// mechanism beside it. Replicated, it reproduces what the loop below used to do exactly: every
+		// rank pushes every augmented dof and the distribution is built non-distributed in place.
+		// Under --distribute it pushes only this rank's rows of each vector block, puts each scalar on
+		// rank 0 alone, and installs an interleaved augmented distribution by POINTER SWAP -- the dof
+		// halo scheme keeps a raw pointer to the distribution object, so rebuilding it in place while
+		// an augmented one is installed would leave the scheme describing a layout that no longer
+		// exists. See AugmentedDofDistributionHelper in src/bifurcation.hpp.
+		//
+		// initialise() must come first, before any dof is pushed and while the DEFAULT assembly handler
+		// is installed: it snapshots the base distribution and rebuilds the halo scheme against the
+		// BASE equations. That holds here -- set_custom_assembler() -> initialize() ->
+		// _create_dof_augmentation() -> _add_augmented_dofs() all run with the default handler.
+		aug.helper = new AugmentedDofDistributionHelper();
+		aug.helper->initialise(this);
+
+		std::vector<AugmentedDofDistributionHelper::Block> layout;
 		unsigned vindex=0,sindex=0,pindex=0;
 		for (unsigned int ti=0;ti<aug.types.size();ti++)
 		{
 			if (aug.types[ti]==0)
 			{
-				auto &v=aug.augmented_vectors[vindex];
-				for (unsigned i=0;i<v.size();i++)
+				// Python registers the guess at full global length; keep this rank's rows of it.
+				auto &staged=aug.augmented_vectors[vindex];
+				if (staged.size()!=aug.helper->base_nrow())
 				{
-					this->GetDofPtr().push_back(&(v[i]));
+					throw_runtime_error("An augmented dof vector of length "+std::to_string(staged.size())+
+										" was registered for a problem with "+std::to_string(aug.helper->base_nrow())+
+										" base dofs. An augmented vector block must have one entry per base dof.");
 				}
+				oomph::DoubleVectorWithHaloEntries *block=new oomph::DoubleVectorWithHaloEntries();
+				aug.helper->build_base_vector(*block);
+				const unsigned first_row=aug.helper->base_first_row();
+				const unsigned n_row_local=aug.helper->base_nrow_local();
+				for (unsigned n=0;n<n_row_local;n++) (*block)[n]=staged[first_row+n];
+				aug.vector_blocks.push_back(block);
+				layout.push_back(AugmentedDofDistributionHelper::Block::vector(block));
 				vindex++;
 			}
 			else if (aug.types[ti]==1)
 			{
-				this->GetDofPtr().push_back(&(aug.augmented_scalars[sindex]));
+				layout.push_back(AugmentedDofDistributionHelper::Block::scalar(&(aug.augmented_scalars[sindex])));
 				sindex++;
 			}
 			else if (aug.types[ti]==2)
 			{
-				this->GetDofPtr().push_back(&this->get_global_parameter(aug.augmented_parameters[pindex])->value());
+				layout.push_back(AugmentedDofDistributionHelper::Block::scalar(&this->get_global_parameter(aug.augmented_parameters[pindex])->value()));
 				pindex++;
 			}
 		}
+		aug.helper->build_augmented_dofs(layout);
+		// The staged copies are dead once the blocks hold the values: keeping them would leave two
+		// sources of truth for the same unknowns, and only the blocks are in Dof_pt.
+		aug.augmented_vectors.clear();
+		aug.augmented_vectors.shrink_to_fit();
+
 		aug.split_offsets.push_back(this->GetDofPtr().size());
 		aug.finalized=true;
-
-		this->GetDofDistributionPt()->build(this->communicator_pt(),this->GetDofPtr().size(), false);
+		this->active_augmentation=&aug;
+		// Only needed when the scalars are rank-0-only, i.e. when distributed; installed
+		// unconditionally anyway so that the handler in place does not depend on the regime (the
+		// structure-id key includes its type name, and a key that changed with nproc would be worse
+		// than a no-op handler).
+		// Not deleted here either: if one is somehow still installed, reset_assembly_handler_to_default()
+		// owns it (see the teardown), and if it is not installed it has already been freed.
+		if (this->python_augmentation_sync_handler && this->assembly_handler_pt() == this->python_augmentation_sync_handler)
+		{
+			this->reset_assembly_handler_to_default();
+		}
+		this->python_augmentation_sync_handler = new PythonAugmentationSyncHandler(&aug);
+		this->assembly_handler_pt() = this->python_augmentation_sync_handler;
 	}
 
 
@@ -8306,7 +8837,7 @@ namespace pyoomph
 	// runs sparse_assemble_row_or_column_compressed_base_problem(), then unpacks the resulting raw
 	// buffers into plain std::vectors (data/csrdata) for return to the caller (e.g. the Python binding),
 	// freeing the raw buffers as it goes. Always operates on the unaugmented dof count.
-	void Problem::assemble_multiassembly(std::vector<std::string> what,std::vector<std::string> contributions,std::vector<std::string> params,std::vector<std::vector<double>> & hessian_vectors,std::vector<unsigned> & hessian_vector_indices,std::vector<std::vector<double>> & data,std::vector<std::vector<int>> &csrdata,unsigned & ndof,std::vector<int> & return_indices)
+	void Problem::assemble_multiassembly(std::vector<std::string> what,std::vector<std::string> contributions,std::vector<std::string> params,std::vector<std::vector<double>> & hessian_vectors,std::vector<unsigned> & hessian_vector_indices,std::vector<std::vector<double>> & data,std::vector<std::vector<int>> &csrdata,unsigned & ndof,std::vector<int> & return_indices,unsigned & nrow_local,unsigned & first_row)
 	{
 		if (what.size()!=contributions.size()) throw_runtime_error("Number of what and contributions must match");
 		oomph::Vector<int*> column_or_row_index,row_or_column_start;		
@@ -8324,6 +8855,19 @@ namespace pyoomph
 			{
 				multiassembly_wants_transposed = true;
 				break;
+			}
+		}
+		// Every parameter derivative assembled here is the elemental one: with dof removal on, the part
+		// that runs through the prescribed Dirichlet values is lost (see add_Dirichlet_parameter_derivative).
+		if (this->dirichlets_by_removing_from_dof_vector)
+		{
+			std::set<std::string> warned_here;
+			for (const auto &pn : params)
+			{
+				if (pn == "" || warned_here.count(pn) || !global_params_by_name.count(pn))
+					continue;
+				warned_here.insert(pn);
+				this->warn_if_Dirichlet_parameter_derivative_is_lost(&(global_params_by_name[pn]->value()));
 			}
 		}
 		oomph::AssemblyHandler * old_handler=this->assembly_handler_pt();
@@ -8348,12 +8892,39 @@ namespace pyoomph
 		nnz.resize(nmatrix);
 		residuals.resize(nvector);
 		this->sparse_assemble_row_or_column_compressed_base_problem(column_or_row_index,row_or_column_start,value,nnz,residuals,true);
+		// How many rows came back. Serially, and whenever the assembly above took its own (global)
+		// path, that is all of them; under mpirun it is this rank's block of the base equations, and
+		// the caller needs first_row to know which block. Taken from the same distribution the
+		// assembly was given rather than recomputed, so the two cannot drift apart.
+		nrow_local = ndof;
+		first_row = 0;
+#ifdef OOMPH_HAS_MPI
+		if (Communicator_pt && Communicator_pt->nproc() > 1)
+		{
+			// Must mirror the target chosen in sparse_assemble_row_or_column_compressed_base_problem()
+			// exactly: the base dof distribution when it is distributed, a uniform split otherwise.
+			AugmentedDofDistributionHelper *helper = this->augmented_dof_distribution_helper();
+			oomph::LinearAlgebraDistribution *base_dist =
+				(helper && helper->distributed()) ? helper->base_dist_pt() : NULL;
+			if (base_dist && base_dist->distributed())
+			{
+				nrow_local = base_dist->nrow_local();
+				first_row = base_dist->first_row();
+			}
+			else
+			{
+				oomph::LinearAlgebraDistribution target(this->communicator_pt(), ndof, true);
+				nrow_local = target.nrow_local();
+				first_row = target.first_row();
+			}
+		}
+#endif
 		data.resize(nvector+nmatrix);
 		csrdata.resize(2*nmatrix);
 		for (unsigned int i=0;i<nvector;i++) 
 		{
-			data[i].resize(ndof);
-			for (unsigned int j=0;j<ndof;j++) data[i][j]=residuals[i][j];
+			data[i].resize(nrow_local);
+			for (unsigned int j=0;j<nrow_local;j++) data[i][j]=residuals[i][j];
 			delete [] residuals[i];
 		}
 		for (unsigned int i=0;i<nmatrix;i++) 
@@ -8361,8 +8932,8 @@ namespace pyoomph
 			data[nvector+i].resize(nnz[i]);
 			
 			for (unsigned int j=0;j<nnz[i];j++) data[nvector+i][j]=value[i][j];
-			csrdata[2*i].resize(ndof+1);
-			for (unsigned int j=0;j<ndof+1;j++) csrdata[2*i][j]=row_or_column_start[i][j];
+			csrdata[2*i].resize(nrow_local+1);
+			for (unsigned int j=0;j<nrow_local+1;j++) csrdata[2*i][j]=row_or_column_start[i][j];
 			csrdata[2*i+1].resize(nnz[i]);
 			for (unsigned int j=0;j<nnz[i];j++) csrdata[2*i+1][j]=column_or_row_index[i][j];
 			delete [] value[i];
@@ -8974,6 +9545,8 @@ namespace pyoomph
 		if (!ah || typeid(*ah) != typeid(oomph::AssemblyHandler)) return std::make_tuple(false, false);
 		if (use_custom_residual_jacobian) return std::make_tuple(false, false);
 		if (replace_RJM_by_param_deriv) return std::make_tuple(false, false);
+		// The identity rows stay symmetric only together with the zeroed columns.
+		if (!dirichlets_by_removing_from_dof_vector && keep_dirichlet_columns) return std::make_tuple(false, false);
 		int ri = -1;
 		for (unsigned i = 0; i < residual_names.size(); i++)
 			if (residual_names[i] == residual_name) { ri = i; break; }
@@ -8997,6 +9570,75 @@ namespace pyoomph
 
 
 
+
+	// Printed form of a unit, for the error messages below.
+	static std::string unit_to_str(const GiNaC::ex &u)
+	{
+		std::ostringstream oss;
+		oss << u;
+		return oss.str();
+	}
+
+	void GlobalParameterDescriptor::set_unit(const GiNaC::ex &u)
+	{
+		// Canonicalise exactly as Problem.set_scaling does: collect the base units once, then once more
+		// out of the collected unit, so that e.g. 1*pico*liter becomes a single 1e-15*meter^3 factor.
+		GiNaC::ex factor, unit, rest;
+		if (!expressions::collect_base_units(u, factor, unit, rest))
+		{
+			throw_runtime_error("The unit " + unit_to_str(u) + " given for the global parameter '" + name + "' is not a simple dimensional value, i.e. a number times a product of base units.");
+		}
+		GiNaC::ex factor2, unit2, rest2;
+		if (!expressions::collect_base_units(unit, factor2, unit2, rest2))
+		{
+			throw_runtime_error("The unit " + unit_to_str(u) + " given for the global parameter '" + name + "' is not a simple dimensional value, i.e. a number times a product of base units.");
+		}
+		// The numerical part must be a plain number: a unit containing a field, a scale(...) placeholder
+		// or another parameter cannot be divided out of a value on the Python side, which is where
+		// .value converts. Checked numerically, but the unit is STORED symbolically, so that an exact
+		// rational prefactor (every SI prefix is one - see pyoomph/expressions/units.py) stays exact.
+		// An inexact factor would make collect_base_units' analysis of it inexact too; see
+		// dev_docs/subexpression_unit_analysis_stall.md section 5.4 for what that costs.
+		GiNaC::ex numpart = factor * rest * factor2 * rest2;
+		double numval;
+		try
+		{
+			numval = expressions::eval_to_double(numpart);
+		}
+		catch (...)
+		{
+			throw_runtime_error("The unit " + unit_to_str(u) + " given for the global parameter '" + name + "' is not a plain number times base units. A scale(...) placeholder, a field or another parameter cannot be used as a unit.");
+		}
+		if (numval == 0.0)
+		{
+			throw_runtime_error("The unit given for the global parameter '" + name + "' evaluates to zero.");
+		}
+		GiNaC::ex canonical = numpart * unit2;
+		if (this->has_unit() && !Unit.is_equal(canonical))
+		{
+			throw_runtime_error("The global parameter '" + name + "' already has the unit " + unit_to_str(Unit) + " and a parameter's unit cannot be changed (the generated code has baked its numerical factor in). Got " + unit_to_str(canonical) + ".");
+		}
+		Unit = canonical;
+	}
+
+	double GlobalParameterDescriptor::nondimensionalise(const GiNaC::ex &v) const
+	{
+		try
+		{
+			return expressions::eval_to_double(v / Unit);
+		}
+		catch (...)
+		{
+			if (this->has_unit())
+			{
+				throw_runtime_error("Cannot interpret " + unit_to_str(v) + " as a value of the global parameter '" + name + "', whose unit is " + unit_to_str(Unit) + ".");
+			}
+			else
+			{
+				throw_runtime_error("Cannot interpret " + unit_to_str(v) + " as a value of the global parameter '" + name + "', which is dimensionless. Declare it with a unit, e.g. define_global_parameter(" + name + "=..., unit=...), to give it a dimension.");
+			}
+		}
+	}
 
 	void GlobalParameterDescriptor::set_analytic_derivative(bool active)
 	{
@@ -9052,27 +9694,113 @@ namespace pyoomph
 		return start;
 	}      
 
+	// Index 0 is the base dof block; index i>0 is the (i-1)-th registered entry, which is how the
+	// callers in bifurcation_tools.py read it (split(startindex=1) = "everything I added").
+	//
+	// Read from the vector blocks and the scalars directly rather than by walking Dof_pt with
+	// split_offsets. Those offsets describe the NAIVE [base | block | block | scalar] numbering, which
+	// stops being the order Dof_pt is in as soon as the layout is distributed -- rank d then holds its
+	// base rows, then its rows of each block, with the scalars on rank 0 alone. The blocks are the
+	// source of truth for their own values in every regime, so this needs no translation table.
+	//
+	// A vector block comes back as this rank's OWNED rows. Serially and on a replicated run that is
+	// the whole thing, exactly as before; under --distribute it is a row block, and a caller that
+	// treats it as a global vector is wrong in a way that only MPI exposes.
 	std::vector<std::vector<double>> DofAugmentations::split(unsigned int startindex,int endindex)
 	{
 		if (!finalized) throw_runtime_error("Cannot split non-finalized dofs");
-		auto  dofptr=this->problem->GetDofPtr();		
-		if (dofptr.size()!=split_offsets.back()) throw_runtime_error("Invalid number of dofs. Likely, the dofs has changed meanwhile");
+		if (!helper) throw_runtime_error("The augmented dofs have no distribution helper; they were not added to the problem");
 		std::vector<std::vector<double>> res;
-		if (endindex<0) endindex=split_offsets.size()+(endindex);		
+		// Addressable blocks are 0 (the base dofs) .. types.size(), so the exclusive end that means
+		// "everything" is types.size()+1. Negative endindex counts back from there, which reproduces
+		// the old arithmetic on split_offsets (whose size was types.size()+2).
+		const int end_of_all=(int)types.size()+1;
+		if (endindex<0) endindex=end_of_all+1+endindex;
 		if (endindex<0) return res;
-		if (endindex>=(int)split_offsets.size())  throw_runtime_error("Invalid end index");
+		if (endindex>end_of_all) throw_runtime_error("Invalid end index");
 		for (int i=(int)startindex;i<endindex;i++)
 		{
-			unsigned length=split_offsets[i+1]-split_offsets[i];
-			//std::cout << "SPlIT INDEX "<< i << " " << length << " FROM " << split_offsets[i] << " TO " << split_offsets[i+1] <<std::endl;
-			res.push_back(std::vector<double>(length));
-			for (unsigned int vi=0;vi<length;vi++) 
+			if (i==0)
 			{
-				//std::cout << "DOFPTR" << " at " << split_offsets[i]+vi << "  " << dofptr[split_offsets[i]+vi] <<std::endl << std::flush;
-				res.back()[vi]=*dofptr[split_offsets[i]+vi];
+				// The base dofs, as the problem's own local rows.
+				const unsigned n=helper->base_nrow_local();
+				res.push_back(std::vector<double>(n));
+				auto &dofptr=this->problem->GetDofPtr();
+				for (unsigned k=0;k<n;k++) res.back()[k]=*dofptr[k];
+				continue;
+			}
+			const unsigned ti=(unsigned)(i-1);
+			// Which vector/scalar/parameter this entry is: count the earlier ones of each kind.
+			unsigned vindex=0,sindex=0,pindex=0;
+			for (unsigned t=0;t<ti;t++)
+			{
+				if (types[t]==0) vindex++;
+				else if (types[t]==1) sindex++;
+				else pindex++;
+			}
+			if (types[ti]==0)
+			{
+				oomph::DoubleVectorWithHaloEntries *block=vector_blocks[vindex];
+				const unsigned n=block->nrow_local();
+				res.push_back(std::vector<double>(n));
+				for (unsigned k=0;k<n;k++) res.back()[k]=(*block)[k];
+			}
+			else if (types[ti]==1)
+			{
+				res.push_back(std::vector<double>(1,augmented_scalars[sindex]));
+			}
+			else
+			{
+				res.push_back(std::vector<double>(1,this->problem->get_global_parameter(augmented_parameters[pindex])->value()));
 			}
 		}
 		return res;
+	}
+
+	void DofAugmentations::collect_scalar_pointers(std::vector<double *> &out)
+	{
+		out.clear();
+		unsigned sindex = 0, pindex = 0;
+		for (unsigned ti = 0; ti < types.size(); ti++)
+		{
+			if (types[ti] == 1) out.push_back(&(augmented_scalars[sindex++]));
+			else if (types[ti] == 2) out.push_back(&this->problem->get_global_parameter(augmented_parameters[pindex++])->value());
+		}
+	}
+
+	void DofAugmentations::synchronise_scalars()
+	{
+		if (!helper || !helper->distributed()) return;
+		std::vector<double *> scalars;
+		collect_scalar_pointers(scalars);
+		helper->synchronise_scalar_pointers(scalars);
+	}
+
+	// Puts the base dof distribution back and drops the helper. Called from
+	// Problem::reset_augmented_dof_vector_to_nonaugmented() and from the destructor, so a Python
+	// object that outlives its augmentation does not free a helper the problem is still pointing at.
+	void DofAugmentations::release_distribution()
+	{
+		if (helper)
+		{
+			helper->restore_base_distribution();
+			delete helper;
+			helper = NULL;
+		}
+		for (auto *b : vector_blocks) delete b;
+		vector_blocks.clear();
+	}
+
+	// Frees our own storage and NOTHING else. Deliberately does not touch the problem: this object is
+	// owned by Python and may well be collected after the Problem it was made from is gone, and a
+	// destructor that reached into the problem to put a distribution back would do it through a
+	// dangling pointer. Restoring the distribution is Problem::reset_augmented_dof_vector_to_nonaugmented()'s
+	// job, which is what AugmentedAssemblyHandler.finalize() calls; by then the dofs are out of Dof_pt.
+	DofAugmentations::~DofAugmentations()
+	{
+		if (helper) { delete helper; helper = NULL; }
+		for (auto *b : vector_blocks) delete b;
+		vector_blocks.clear();
 	}
 
 }

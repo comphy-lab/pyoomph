@@ -15,10 +15,10 @@ dependencies = [
 ]
 readme = "README.md"
 requires-python = ">=3.10"
-authors = [  { name="Christian Diddens", email="c.diddens@utwente.nl" },  { name="Duarte Rocha", email="d.rocha@utwente.nl" },  { name="Maxim de Wildt",email="m.dewildt@utwente.nl" },  ]
+authors = [  { name="Christian Diddens", email="c.diddens@utwente.nl" },  { name="Duarte Rocha" },  { name="Maxim de Wildt" },  ]
 license = { file = "COPYING" }
 classifiers=[
-        'Development Status :: 3 - Alpha',
+        'Development Status :: 4 - Beta',
         'Intended Audience :: Science/Research',
         'Natural Language :: English',
         'License :: OSI Approved :: GNU General Public License v3 (GPLv3)',
@@ -239,7 +239,7 @@ before-all = [
 # targets do, and can end up built for the *host* arch instead of the
 # arch cibuildwheel is actually targeting for this job. Fail fast instead
 # of shipping a silently-mismatched wheel; run this job on a native
-# arm64 runner (e.g. GitHub's macos-14/macos-15) instead of cross-building
+# arm64 runner (e.g. GitHub's macos-15/macos-26) instead of cross-building
 # arm64 wheels under Rosetta on an x86_64 runner.
 #"if [ \"$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)\" = \"1\" ]; then echo 'error: running under Rosetta2 translation - use a native-arch runner instead' >&2; exit 1; fi",
 # NOTE: see the same caveat as the Linux before-all above, re:

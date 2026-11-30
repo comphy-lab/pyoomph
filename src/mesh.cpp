@@ -28,6 +28,7 @@ The main author may be contacted at c.diddens@utwente.nl
 #include <cassert>
 #include <chrono>
 #include <functional>
+#include <set>
 
 #include "elements.hpp"
 #include "elements_concrete.hpp"
@@ -515,6 +516,24 @@ namespace pyoomph
   // level-wise element numbers keeps it independent of how many elements the other ranks hold, so the
   // same description can be replayed on any partition (and serially).
   //
+  // Built from the STAMPED addresses (element_structural_key), not from a live walk of the tree. A
+  // live walk cannot answer this on a distributed mesh that was already refined when it was
+  // distributed: Problem::distribute() re-roots the forest at whatever the leaves were then (see
+  // global_root_path in elements.hpp), so the live root of a kept leaf is an element that never went
+  // through assign_global_base_element_indices() and reports global_base_index == -1. Every such
+  // tree used to land in the single map entry -1, merging the signatures of unrelated roots under the
+  // sentinel, which _sorted_records then reported as "two processes describe different refinement
+  // trees for root element -1". Measured on droplet_spread_marangoni_and_gravity.py at 4 ranks:
+  // one tree per rank, all four keyed -1. The stamp survives both the distribution and the
+  // refinement afterwards, so it is the only thing that still says where a leaf sits.
+  //
+  // What a rank can therefore report is the part of each tree it holds: the paths of its own
+  // elements (halo copies included) and their ancestors. A rank that holds only part of a tree
+  // reports that part as a tree of its own, with the subtrees it does not hold appearing as leaves;
+  // the union over the ranks, taken in _sorted_records, is the whole tree. Serially the set is
+  // complete to begin with and the result is bit-identical to the old live walk, so the file format
+  // is unchanged.
+  //
   // One pass over the elements for all roots together: doing it per root meant re-scanning the whole
   // element vector to find that root, which is quadratic and dominated the writing of a state file
   // (222 ms of 228 ms on a 900-element mesh).
@@ -523,35 +542,39 @@ namespace pyoomph
     roots.clear();
     lengths.clear();
     data.clear();
-    std::map<long, oomph::Tree *> tree_of_root; // ordered, so the roots come out ascending
+    std::map<long, std::set<long>> paths_of_root; // ordered, so the roots come out ascending
     for (unsigned ie = 0; ie < this->nelement(); ie++)
     {
-      BulkElementBase *root = root_element_of(this->element_pt(ie));
-      if (!root)
-        continue;
-      oomph::RefineableElement *re = dynamic_cast<oomph::RefineableElement *>(this->element_pt(ie));
-      oomph::Tree *t = (re && re->tree_pt() ? re->tree_pt()->root_pt() : NULL);
-      auto it = tree_of_root.find(root->global_base_index);
-      if (it == tree_of_root.end())
-        tree_of_root[root->global_base_index] = t;
-      else if (!it->second)
-        it->second = t;
+      long r = -1, p = 1;
+      if (!element_structural_key(this->element_pt(ie), r, p))
+        continue; // unaddressable, exactly as the old live-root lookup skipped a rootless element
+      std::set<long> &present = paths_of_root[r];
+      // Insert the element and then its ancestors. Stopping at the first path already present keeps
+      // this linear in the number of elements rather than in elements x depth.
+      for (long q = p; q > 0; q /= 8)
+        if (!present.insert(q).second)
+          break;
     }
-    std::function<void(oomph::Tree *)> walk = [&](oomph::Tree *t)
+    for (auto &entry : paths_of_root)
     {
-      unsigned ns = t->nsons();
-      data.push_back((int)ns);
-      for (unsigned s = 0; s < ns; s++)
-        walk(t->son_pt(s));
-    };
-    for (auto &entry : tree_of_root)
-    {
+      const std::set<long> &present = entry.second;
       roots.push_back(entry.first);
       size_t before = data.size();
-      if (entry.second)
-        walk(entry.second);
+      std::function<void(long)> walk = [&](long path)
+      {
+        // Son s of path is path*8+(s+1); 3 bits per level, so at most 8 sons (an octree).
+        int ns = 0;
+        for (int s = 0; s < 8; s++)
+          if (present.count(path * 8 + (s + 1)))
+            ns = s + 1;
+        data.push_back(ns);
+        for (int s = 0; s < ns; s++)
+          walk(path * 8 + (s + 1));
+      };
+      if (present.count(1))
+        walk(1);
       else
-        data.push_back(0); // no tree at all, i.e. a mesh that cannot be refined
+        data.push_back(0); // cannot happen: path 1 is the ancestor of every element of this root
       lengths.push_back((int)(data.size() - before));
     }
   }
@@ -2932,6 +2955,55 @@ namespace pyoomph
       BulkElementBase *el = dynamic_cast<BulkElementBase *>(this->element_pt(n));
       el->setup_additional_dof_constraints();
     }
+  }
+
+  // Freeze the Lagrangian (undeformed reference) configuration on exactly the nodes whose Eulerian
+  // position the macro map has just placed -- and on no others.
+  //
+  // The mesh-wide set_lagrangian_nodal_coordinates() below is the right thing for an explicit,
+  // opted-in re-bake (remeshing, SetLagrangianToEulerianAfterSolve), but it is the wrong thing during
+  // setup: Problem.initialise() applies the Dirichlet conditions BEFORE it maps the nodes on the
+  // macro elements, so a mesh-wide xi := x there baked a prescribed boundary position into the
+  // reference configuration. Both smoothers write their residual purely in displ = x - X, so
+  // displ == 0 then solves the mesh-motion equation exactly with the boundary sitting where it was
+  // told: the boundary moved and the interior stayed at exactly its undeformed position, and a value
+  // referring to var("lagrangian_*") composed with itself on the next pass. A mesh WITH macro
+  // elements never showed it, because map_nodes_on_macro_element() re-derives x from the geometry and
+  // undoes the displacement just before the freeze; a plain RectangularQuadMesh has no macro element
+  // at all, so nothing undid it. dev_docs/position_dirichlet_mesh_motion.md has the measurements.
+  //
+  // Restricting the freeze to the macro-mapped nodes keeps what the freeze is for -- the mesh template
+  // sets xi := x at construction (meshtemplate.cpp) and only afterwards snaps x onto the curved macro
+  // geometry, so on those nodes xi genuinely has to be corrected -- while leaving every other node's
+  // reference at the as-built coordinate, which is the only configuration that is neither a Dirichlet
+  // value, nor an initial condition, nor a solution.
+  unsigned Mesh::freeze_lagrangian_on_macro_mapped_nodes()
+  {
+    unsigned frozen = 0;
+    oomph::Vector<double> r;
+    const unsigned long n_el = nelement();
+    for (unsigned long e = 0; e < n_el; e++)
+    {
+      BulkElementBase *el = dynamic_cast<BulkElementBase *>(this->element_pt(e));
+      if (!el || !el->macro_elem_pt()) continue;
+      const unsigned n_node = el->nnode();
+      for (unsigned ni = 0; ni < n_node; ni++)
+      {
+        if (!el->macro_position_of_node(ni, r)) continue;
+        Node *node_pt = dynamic_cast<Node *>(el->node_pt(ni));
+        if (!node_pt) continue;
+        // Every Lagrangian type and every history level, for the same reason
+        // map_nodes_on_macro_element() writes every level: oomph's synchronise_nonhanging_nodes
+        // compares them while distributing.
+        const unsigned n_lagrangian = node_pt->nlagrangian();
+        const unsigned n_lagrangian_type = node_pt->nlagrangian_type();
+        for (unsigned k = 0; k < n_lagrangian_type; k++)
+          for (unsigned j = 0; j < n_lagrangian; j++)
+            node_pt->xi_gen(k, j) = node_pt->x_gen(k, j);
+        frozen++;
+      }
+    }
+    return frozen;
   }
 
   void Mesh::set_lagrangian_nodal_coordinates()
@@ -5542,6 +5614,8 @@ namespace pyoomph
   // Defined further down, next to the ElementModeFit/sample_local_coordinates it reuses.
   static void set_DL_initial_condition(BulkElementBase *el, DynamicJITCode *ci, const JITFuncSpec_Table_FiniteElement_t *ft,
                                        double *normal, unsigned icindex);
+  static void set_DL_Dirichlet_condition(BulkElementBase *el, const JITFuncSpec_Table_FiniteElement_t *ft, unsigned fieldindex,
+                                         double *normal, bool only_update_vals, DirichletParameterDerivativeCollector *collect);
 
   // Evaluate and assign the named initial-condition set ic_name to every dof of every element in this
   // mesh, at every stored time-history level. If this mesh has a well-defined normal (codim-1, i.e.
@@ -5784,8 +5858,47 @@ namespace pyoomph
     }
   }
 
-  void Generic_SetDirichletCondition(BulkElementBase *elempt, oomph::Data *data, DynamicJITCode *ci, int fieldindex, unsigned valindex, double *x_buffer, double *x_lagr, double *normal, bool only_update_vals)
+  // d(Dirichlet value)/d(the collector's parameter) of one dof at the current time, or NaN for a pin-only
+  // condition, whose value - and hence its derivative - is whatever the dof already holds.
+  static double Generic_DirichletConditionDParameter(BulkElementBase *elempt, oomph::Data *data, DynamicJITCode *ci, int fieldindex, double *x_buffer, double *x_lagr, double *normal, DirichletParameterDerivativeCollector *collect)
   {
+    auto *ft = ci->get_func_table();
+    const double time_local = data->time_stepper_pt()->time_pt()->time(0);
+    // A pin-only condition returns default_val untouched, and that is the only way to tell it apart from
+    // here without a second table in the generated code. A genuine condition that evaluates to NaN
+    // would already have put a NaN into the dof.
+    const double probe = ft->DirichletConditionFunc(elempt->get_eleminfo(), fieldindex, x_buffer, x_lagr, normal, time_local, std::numeric_limits<double>::quiet_NaN());
+    if (std::isnan(probe))
+      return probe;
+    if (!ft->Dirichlet_dparameter_status)
+      return 0.0;
+    for (unsigned int i = 0; i < ft->numglobal_params; i++)
+    {
+      if (ft->global_paramindices[i] != collect->global_param_index)
+        continue;
+      if (ft->Dirichlet_dparameter_status[i] == JIT_DIRICHLET_DPARAM_UNAVAILABLE)
+      {
+        collect->unavailable = true;
+        return 0.0;
+      }
+      if (ft->Dirichlet_dparameter_status[i] != JIT_DIRICHLET_DPARAM_AVAILABLE || !ft->DirichletConditionDParameterFunc)
+        return 0.0;
+      return ft->DirichletConditionDParameterFunc(elempt->get_eleminfo(), fieldindex, i, x_buffer, x_lagr, normal, time_local);
+    }
+    return 0.0;
+  }
+
+  void Generic_SetDirichletCondition(BulkElementBase *elempt, oomph::Data *data, DynamicJITCode *ci, int fieldindex, unsigned valindex, double *x_buffer, double *x_lagr, double *normal, bool only_update_vals, DirichletParameterDerivativeCollector *collect = NULL)
+  {
+    if (collect)
+    {
+      // Only the current time level: a parameter derivative holds the history fixed, as it does for the
+      // residual's own dR/dp.
+      const double d = Generic_DirichletConditionDParameter(elempt, data, ci, fieldindex, x_buffer, x_lagr, normal, collect);
+      if (!std::isnan(d))
+        collect->entries[std::make_pair(data, valindex)] = d;
+      return;
+    }
     auto *ts = data->time_stepper_pt();
     auto *Time_pt = ts->time_pt();
     for (unsigned t = 0; t < Time_pt->ndt(); t++)
@@ -5798,6 +5911,17 @@ namespace pyoomph
       if (!only_update_vals)
         data->pin(valindex);
     }
+  }
+
+  void Mesh::collect_Dirichlet_parameter_derivatives(DirichletParameterDerivativeCollector &c)
+  {
+    struct Reset
+    {
+      Mesh *m;
+      ~Reset() { m->dirichlet_dparam_collector = NULL; }
+    } reset{this};
+    dirichlet_dparam_collector = &c;
+    this->setup_Dirichlet_conditions(true);
   }
 
   // Toggle whether the named Dirichlet condition is currently enforced. "mesh_x"/"y"/"z" are aliased
@@ -6142,7 +6266,7 @@ namespace pyoomph
         int valindex = -1 - d;
         if (dirichlet_active[valindex + Doffset])
         {
-          Generic_SetDirichletCondition(el, nodept->variable_position_pt(), el->get_jit_code(), valindex, d, x_buffer, x_lagr, normal, only_update_vals);
+          Generic_SetDirichletCondition(el, nodept->variable_position_pt(), el->get_jit_code(), valindex, d, x_buffer, x_lagr, normal, only_update_vals, dirichlet_dparam_collector);
         }
       }
     }
@@ -6164,7 +6288,7 @@ namespace pyoomph
         {
           if (dirichlet_active[fieldindex + offset + Doffset])
           {
-            Generic_SetDirichletCondition(el, nodept, el->get_jit_code(), fieldindex + offset, fieldindex + offset, x_buffer, x_lagr, normal, only_update_vals);
+            Generic_SetDirichletCondition(el, nodept, el->get_jit_code(), fieldindex + offset, fieldindex + offset, x_buffer, x_lagr, normal, only_update_vals, dirichlet_dparam_collector);
           }
         }
         offset += space_info->numfields_basebulk;
@@ -6197,7 +6321,7 @@ namespace pyoomph
               unsigned bindex = el->get_DG_buffer_index(space_info->space_index, fieldindex);
               if (dirichlet_active[bindex + Doffset])
               {
-                Generic_SetDirichletCondition(el, el->get_DG_nodal_data(space_info->space_index, fieldindex), el->get_jit_code(), bindex, el->get_DG_node_index(space_info->space_index, fieldindex, ni), x_buffer, x_lagr, normal, only_update_vals);
+                Generic_SetDirichletCondition(el, el->get_DG_nodal_data(space_info->space_index, fieldindex), el->get_jit_code(), bindex, el->get_DG_node_index(space_info->space_index, fieldindex, ni), x_buffer, x_lagr, normal, only_update_vals, dirichlet_dparam_collector);
               }
             }
         }
@@ -6240,7 +6364,7 @@ namespace pyoomph
             int valindex = -1 - d;
             if (dirichlet_active[valindex + Doffset])
             {
-              Generic_SetDirichletCondition(el, nodept->variable_position_pt(), el->get_jit_code(), valindex, d, x_buffer, x_lagr, normal, only_update_vals);
+              Generic_SetDirichletCondition(el, nodept->variable_position_pt(), el->get_jit_code(), valindex, d, x_buffer, x_lagr, normal, only_update_vals, dirichlet_dparam_collector);
             }
           }
 
@@ -6251,7 +6375,7 @@ namespace pyoomph
             {
               if (dirichlet_active[fieldindex + space_info->buffer_offset_basebulk + Doffset])
               {
-                Generic_SetDirichletCondition(el, nodept, el->get_jit_code(), fieldindex + space_info->buffer_offset_basebulk, fieldindex + space_info->buffer_offset_basebulk, x_buffer, x_lagr, normal, only_update_vals);
+                Generic_SetDirichletCondition(el, nodept, el->get_jit_code(), fieldindex + space_info->buffer_offset_basebulk, fieldindex + space_info->buffer_offset_basebulk, x_buffer, x_lagr, normal, only_update_vals, dirichlet_dparam_collector);
               }
             }
           }
@@ -6268,7 +6392,7 @@ namespace pyoomph
               unsigned valindex = dynamic_cast<oomph::BoundaryNodeBase *>(nodept)->index_of_first_value_assigned_by_face_element(space_info->interface_dof_indices[fieldindex]);
               if (dirichlet_active[fieldindex + space_info->buffer_offset_interf + Doffset])
               {
-                Generic_SetDirichletCondition(el, nodept, el->get_jit_code(), fieldindex + space_info->buffer_offset_interf, valindex, x_buffer, x_lagr, normal, only_update_vals);
+                Generic_SetDirichletCondition(el, nodept, el->get_jit_code(), fieldindex + space_info->buffer_offset_interf, valindex, x_buffer, x_lagr, normal, only_update_vals, dirichlet_dparam_collector);
               }
             }
           }
@@ -6276,10 +6400,7 @@ namespace pyoomph
       }
     }
 
-    // Elemental (DL and D0) dofs, evaluated at the element midpoint. DL fields also
-    // carry a linear slope in each local direction j (stored at internal value index
-    // j+1), obtained here by finite-differencing the field value at s_min and s_max
-    // of that direction and dividing by the local coordinate range.
+    // Elemental dofs: D0 evaluated at the element midpoint, DL fitted onto its basis.
     // The two midpoint evaluations are unconditional within the loop body, so without the guard a
     // mesh with no DL/D0 fields at all still evaluated them once per element.
     for (unsigned int ei = 0; any_elemental_active && ei < this->nelement(); ei++)
@@ -6292,62 +6413,12 @@ namespace pyoomph
       for (unsigned int i = 0; i < xlagr.size(); i++)
         x_lagr[i] = xlagr[i];
 
+      // DL: least-squares fitted onto the DL basis, exactly as the initial condition is - see
+      // set_DL_Dirichlet_condition for what the midpoint-plus-slopes scheme it replaced got wrong.
       for (unsigned int fieldindex = 0; fieldindex < ft->info_DL.numfields; fieldindex++)
       {
-        oomph::Vector<double> np(el->nodal_dimension(), 0.0);
-        oomph::Vector<double> np_lagr(el->nodal_dimension(), 0.0);
-        oomph::Vector<double> s(el->dim(), 0.5 * (el->s_min() + el->s_max()));
-        for (unsigned int j = 0; j < s.size(); j++)
-        {
-          double old = s[j];
-          s[j] = el->s_min();
-          el->interpolated_x(s, np);
-          el->interpolated_xi(s, np_lagr);
-          for (unsigned int i = 0; i < xcenter.size(); i++)
-            x_buffer[i] = np[i];
-          for (unsigned int i = 0; i < xlagr.size(); i++)
-            x_lagr[i] = np_lagr[i];
-          if (dirichlet_active[fieldindex + ft->info_DL.buffer_offset_basebulk + Doffset])
-          {
-            Generic_SetDirichletCondition(el, this->element_pt(ei)->internal_data_pt(ft->info_DL.internal_offset_new + fieldindex), el->get_jit_code(), fieldindex + ft->info_DL.buffer_offset_basebulk, 0, x_buffer, x_lagr, normal, only_update_vals);
-
-            auto *ts = this->element_pt(ei)->internal_data_pt(ft->info_DL.internal_offset_new + fieldindex)->time_stepper_pt();
-            oomph::Vector<double> vmin(ts->ntstorage());
-            for (unsigned t = 0; t < vmin.size(); t++)
-              vmin[t] = this->element_pt(ei)->internal_data_pt(ft->info_DL.internal_offset_new + fieldindex)->value(t, 0);
-
-            s[j] = el->s_max();
-            el->interpolated_x(s, np);
-            el->interpolated_xi(s, np_lagr);
-            for (unsigned int i = 0; i < xcenter.size(); i++)
-              x_buffer[i] = np[i];
-            for (unsigned int i = 0; i < xlagr.size(); i++)
-              x_lagr[i] = np_lagr[i];
-            if (dirichlet_active[fieldindex + ft->info_DL.buffer_offset_basebulk + Doffset])
-            {
-              Generic_SetDirichletCondition(el, this->element_pt(ei)->internal_data_pt(ft->info_DL.internal_offset_new + fieldindex), el->get_jit_code(), fieldindex + ft->info_DL.buffer_offset_basebulk, 0, x_buffer, x_lagr, normal, only_update_vals);
-            }
-            oomph::Vector<double> vmax(ts->ntstorage());
-            for (unsigned t = 0; t < vmax.size(); t++)
-              vmax[t] = this->element_pt(ei)->internal_data_pt(ft->info_DL.internal_offset_new + fieldindex)->value(t, 0);
-
-            // Slope in direction j = (value at s_max - value at s_min) / range
-            double denom = el->s_max() - el->s_min();
-            for (unsigned t = 0; t < vmax.size(); t++)
-              this->element_pt(ei)->internal_data_pt(ft->info_DL.internal_offset_new + fieldindex)->set_value(t, j + 1, (vmax[t] - vmin[t]) / denom);
-            // Generic_SetDirichletCondition only ever pins value slot 0, so the slopes used to be
-            // written and then left free: a DirichletBC on a DL field constrained its mean but let the
-            // residual pick the slope, i.e. it did not impose the prescribed value at all.
-            if (!only_update_vals)
-              this->element_pt(ei)->internal_data_pt(ft->info_DL.internal_offset_new + fieldindex)->pin(j + 1);
-          }
-          s[j] = old;
-        }
-        // Finally reapply the Dirichlet condition at the midpoint itself (value slot 0)
         if (dirichlet_active[fieldindex + ft->info_DL.buffer_offset_basebulk + Doffset])
-        {
-          Generic_SetDirichletCondition(el, this->element_pt(ei)->internal_data_pt(ft->info_DL.internal_offset_new + fieldindex), el->get_jit_code(), fieldindex + ft->info_DL.buffer_offset_basebulk, 0, x_buffer, x_lagr, normal, only_update_vals);
-        }
+          set_DL_Dirichlet_condition(el, ft, fieldindex, normal, only_update_vals, dirichlet_dparam_collector);
       }
 
       for (unsigned int i = 0; i < xcenter.size(); i++)
@@ -6359,7 +6430,7 @@ namespace pyoomph
       {
         if (dirichlet_active[fieldindex + ft->info_D0.buffer_offset_basebulk + Doffset])
         {
-          Generic_SetDirichletCondition(el, this->element_pt(ei)->internal_data_pt(ft->info_D0.internal_offset_new + fieldindex), el->get_jit_code(), fieldindex + ft->info_D0.buffer_offset_basebulk, 0, x_buffer, x_lagr, normal, only_update_vals);
+          Generic_SetDirichletCondition(el, this->element_pt(ei)->internal_data_pt(ft->info_D0.internal_offset_new + fieldindex), el->get_jit_code(), fieldindex + ft->info_D0.buffer_offset_basebulk, 0, x_buffer, x_lagr, normal, only_update_vals, dirichlet_dparam_collector);
         }
       }
     }
@@ -6436,7 +6507,7 @@ namespace pyoomph
       {
         if (dirichlet_active[fieldindex + Doffset])
         {
-          Generic_SetDirichletCondition(ode, ode->internal_data_pt(fieldindex), ode->get_jit_code(), fieldindex, 0, x_buffer, x_buffer, normal, only_update_vals);
+          Generic_SetDirichletCondition(ode, ode->internal_data_pt(fieldindex), ode->get_jit_code(), fieldindex, 0, x_buffer, x_buffer, normal, only_update_vals, dirichlet_dparam_collector);
         }
         else if (!only_update_vals)
         {
@@ -7226,6 +7297,57 @@ namespace pyoomph
     }
   };
 
+  // The sample lattice, its physical and Lagrangian positions and the DL fit operator of one element,
+  // shared by the initial and the Dirichlet condition so that the two cannot fit differently.
+  struct DLSampleFit
+  {
+    std::vector<std::vector<double>> slocs;
+    std::vector<std::array<double, 3>> xs, xis;
+    ElementModeFit dlfit;
+
+    bool build(BulkElementBase *el)
+    {
+      std::vector<oomph::Vector<double>> lattice;
+      sample_local_coordinates(el, lattice, 2); // DL is two modes per direction
+      slocs.assign(lattice.size(), std::vector<double>());
+      for (unsigned p = 0; p < lattice.size(); p++)
+        slocs[p].assign(lattice[p].begin(), lattice[p].end());
+
+      dlfit.build(el, slocs, -1, true);
+      if (!dlfit.nmode)
+        return false;
+
+      // The physical and Lagrangian position of every sample point. nlagrangian is taken from the node,
+      // not from the element - see set_DL_initial_condition.
+      const unsigned ndim = el->nodal_dimension();
+      const unsigned nlagr = static_cast<pyoomph::Node *>(el->node_pt(0))->nlagrangian();
+      xs.assign(slocs.size(), {0.0, 0.0, 0.0});
+      xis.assign(slocs.size(), {0.0, 0.0, 0.0});
+      for (unsigned p = 0; p < slocs.size(); p++)
+      {
+        oomph::Vector<double> sv(lattice[p]);
+        oomph::Vector<double> np(ndim, 0.0);
+        el->interpolated_x(sv, np);
+        for (unsigned i = 0; i < ndim && i < 3; i++)
+          xs[p][i] = np[i];
+        // Interpolated from the NODES, not with interpolated_xi: that one loops over the element's
+        // nlagrangian(), which is what was zero here in the first place.
+        if (nlagr)
+        {
+          oomph::Shape psi(el->nnode());
+          el->shape(sv, psi);
+          for (unsigned n = 0; n < el->nnode(); n++)
+          {
+            auto *nod = static_cast<pyoomph::Node *>(el->node_pt(n));
+            for (unsigned i = 0; i < nlagr && i < 3; i++)
+              xis[p][i] += psi[n] * nod->xi(i);
+          }
+        }
+      }
+      return true;
+    }
+  };
+
   // Fills the DL coefficients of one element from an initial condition, by evaluating the IC on a
   // lattice of local sample points and least-squares fitting it onto the DL basis.
   //
@@ -7245,43 +7367,13 @@ namespace pyoomph
     if (!nDL || !el->nnode())
       return;
 
-    std::vector<oomph::Vector<double>> lattice;
-    sample_local_coordinates(el, lattice, 2); // DL is two modes per direction
-    std::vector<std::vector<double>> slocs(lattice.size());
-    for (unsigned p = 0; p < lattice.size(); p++)
-      slocs[p].assign(lattice[p].begin(), lattice[p].end());
-
-    ElementModeFit dlfit;
-    dlfit.build(el, slocs, -1, true);
-    if (!dlfit.nmode)
+    DLSampleFit sf;
+    if (!sf.build(el))
       return;
-
-    // The physical and Lagrangian position of every sample point. nlagrangian is taken from the node,
-    // not from the element - see above.
-    const unsigned ndim = el->nodal_dimension();
-    const unsigned nlagr = static_cast<pyoomph::Node *>(el->node_pt(0))->nlagrangian();
-    std::vector<std::array<double, 3>> xs(slocs.size(), {0.0, 0.0, 0.0}), xis(slocs.size(), {0.0, 0.0, 0.0});
-    for (unsigned p = 0; p < slocs.size(); p++)
-    {
-      oomph::Vector<double> sv(lattice[p]);
-      oomph::Vector<double> np(ndim, 0.0);
-      el->interpolated_x(sv, np);
-      for (unsigned i = 0; i < ndim && i < 3; i++)
-        xs[p][i] = np[i];
-      // Interpolated from the NODES, not with interpolated_xi: that one loops over the element's
-      // nlagrangian(), which is what was zero here in the first place.
-      if (nlagr)
-      {
-        oomph::Shape psi(el->nnode());
-        el->shape(sv, psi);
-        for (unsigned n = 0; n < el->nnode(); n++)
-        {
-          auto *nod = static_cast<pyoomph::Node *>(el->node_pt(n));
-          for (unsigned i = 0; i < nlagr && i < 3; i++)
-            xis[p][i] += psi[n] * nod->xi(i);
-        }
-      }
-    }
+    const auto &slocs = sf.slocs;
+    const auto &xs = sf.xs;
+    const auto &xis = sf.xis;
+    ElementModeFit &dlfit = sf.dlfit;
 
     std::vector<double> vals(slocs.size()), coeffs;
     for (unsigned fieldindex = 0; fieldindex < nDL; fieldindex++)
@@ -7304,6 +7396,79 @@ namespace pyoomph
           d->set_value(t, l, coeffs[l]);
       }
     }
+  }
+
+  // A DirichletBC on a DL field, fitted onto the DL basis like the initial condition above (same lattice,
+  // same operator, through DLSampleFit), and every coefficient pinned.
+  //
+  // This replaced a midpoint value plus one difference quotient per local direction, which assumed a
+  // basis of "value at the centre of [s_min,s_max]^dim, d/ds per direction". That is the DL basis only
+  // on quads and bricks. Every shape_at_s_DL is [1, s_0, s_1, ...], so the constant is the value at s=0:
+  // on a triangle or tet that is a VERTEX, and the scheme put g at s=(0.5,0.5) there - a point on the
+  // hypotenuse - and sampled its slopes at points outside the element. Measured with a linear g, which
+  // DL represents exactly: relative L2 errors of 0.27 on triangles and 0.85 on tets, while quads, bricks
+  // and lines came out exact to roundoff. The initial condition had been moved to the fit for the same
+  // reason; this path had been left on the old scheme.
+  //
+  // The fit is linear in the samples, so the parameter derivative is the fit of the sampled dg/dp, and
+  // it agrees with the value by construction.
+  static void set_DL_Dirichlet_condition(BulkElementBase *el, const JITFuncSpec_Table_FiniteElement_t *ft, unsigned fieldindex,
+                                         double *normal, bool only_update_vals, DirichletParameterDerivativeCollector *collect)
+  {
+    if (!el->nnode())
+      return;
+    DLSampleFit sf;
+    if (!sf.build(el))
+      return;
+    oomph::Data *d = el->internal_data_pt(fieldindex + ft->info_DL.internal_offset_new);
+    const int dfield = fieldindex + ft->info_DL.buffer_offset_basebulk;
+    const unsigned npts = sf.slocs.size();
+    std::vector<double> vals(npts), coeffs;
+    auto *Time_pt = d->time_stepper_pt()->time_pt();
+
+    // Pin-only: the coefficients stay what they are. Detected as in Generic_DirichletConditionDParameter.
+    {
+      double xb[3] = {sf.xs[0][0], sf.xs[0][1], sf.xs[0][2]};
+      double xl[3] = {sf.xis[0][0], sf.xis[0][1], sf.xis[0][2]};
+      if (std::isnan(ft->DirichletConditionFunc(el->get_eleminfo(), dfield, xb, xl, normal, Time_pt->time(0), std::numeric_limits<double>::quiet_NaN())))
+      {
+        if (!collect && !only_update_vals)
+          for (unsigned l = 0; l < sf.dlfit.nmode; l++)
+            d->pin(l);
+        return;
+      }
+    }
+
+    if (collect)
+    {
+      for (unsigned p = 0; p < npts; p++)
+      {
+        double xb[3] = {sf.xs[p][0], sf.xs[p][1], sf.xs[p][2]};
+        double xl[3] = {sf.xis[p][0], sf.xis[p][1], sf.xis[p][2]};
+        vals[p] = Generic_DirichletConditionDParameter(el, d, el->get_jit_code(), dfield, xb, xl, normal, collect);
+      }
+      sf.dlfit.fit(vals, coeffs);
+      for (unsigned l = 0; l < sf.dlfit.nmode; l++)
+        collect->entries[std::make_pair(d, l)] = coeffs[l];
+      return;
+    }
+
+    for (unsigned t = 0; t < Time_pt->ndt(); t++)
+    {
+      const double time_local = Time_pt->time(t);
+      for (unsigned p = 0; p < npts; p++)
+      {
+        double xb[3] = {sf.xs[p][0], sf.xs[p][1], sf.xs[p][2]};
+        double xl[3] = {sf.xis[p][0], sf.xis[p][1], sf.xis[p][2]};
+        vals[p] = ft->DirichletConditionFunc(el->get_eleminfo(), dfield, xb, xl, normal, time_local, 0.0);
+      }
+      sf.dlfit.fit(vals, coeffs);
+      for (unsigned l = 0; l < sf.dlfit.nmode; l++)
+        d->set_value(t, l, coeffs[l]);
+    }
+    if (!only_update_vals)
+      for (unsigned l = 0; l < sf.dlfit.nmode; l++)
+        d->pin(l);
   }
 
   // Local expressions can only be evaluated once the element's (and, for anything reading bulk or

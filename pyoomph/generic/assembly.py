@@ -1,8 +1,8 @@
 from __future__ import annotations
 #  @file
-#  @author Christian Diddens <c.diddens@utwente.nl>
-#  @author Duarte Rocha <d.rocha@utwente.nl>
-#  @author Maxim de Wildt <m.dewildt@utwente.nl>
+#  @author Christian Diddens
+#  @author Duarte Rocha
+#  @author Maxim de Wildt
 #
 #  @section LICENSE
 #
@@ -47,13 +47,44 @@ class CustomAssemblyBase:
         return self.problem
 
 
+    def supports_mpi(self)->bool:
+        """Whether this assembler's algebra is written against a row layout rather than global ones.
+
+        False here on purpose, and the reason the refusal in
+        Problem._require_mpi_capable_assembler() is safe: under mpirun an assembler is handed row
+        BLOCKS, and one that treats them as whole vectors does not fail -- it returns a wrong answer.
+        Override to True only once every vector and matrix the assembler touches goes through
+        pyoomph/generic/distributed_la.py.
+        """
+        return False
+
+    def supports_distributed(self)->bool:
+        """Whether this assembler also works with a PARTITIONED mesh (``--distribute``), not just a
+        replicated ``mpirun``.
+
+        Separate from :py:meth:`supports_mpi` because the two regimes fail differently and are
+        reached in that order. Replicated, the dof layout is non-distributed, so an assembler that
+        went through the row-layout backend produces the whole global system and the handoff slices
+        it. Distributed, the layout is a genuine partition and every placement has to be right.
+        Defaults to ``supports_mpi()``; override to False to accept one and refuse the other.
+        """
+        return self.supports_mpi()
+
     def has_custom_solve_routine(self)->bool:
         # You can override the default solve routine for J*dU=R
         return False
     
-    def custom_solve_routine(self, solve_Jx_b:Callable[[NPFloatArray],NPFloatArray], b:NPFloatArray) -> NPFloatArray:
-        # You can override the default solve routine for J*dU=R
-        # This is only called if has_custom_solve_routine() returns True
+    def custom_solve_routine(self, solve_Jx_b:Callable[[NPFloatArray],NPFloatArray], b:NPFloatArray,
+                             first_row:int=0, reduce_dot:bool=False) -> NPFloatArray:
+        """Drive the solve of J*dU = R yourself. Only called if has_custom_solve_routine() is True.
+
+        ``first_row``/``reduce_dot`` describe WHICH ROWS ``b`` is, and come from the caller: the
+        solver's distributed entry point passes its block offset and reduce_dot=True, a serial one
+        the defaults. An implementation that reduces -- an inner product over the increment, say --
+        must thread them through, because the offsets decide which entries it is summing. They
+        cannot be inferred from len(b): on a small system rank 0 may own every row and rank 1 none,
+        so a decision taken from the local length sends the ranks into different collectives.
+        """
         raise NotImplementedError("Custom solve routine not implemented")
 
     def invalidate_cache(self)->None:
@@ -161,91 +192,89 @@ class FixedMeshMaxQuadraticNonlinearAssembly(CustomAssemblyBase):
     def update_tensor_cache(self)->None:
         """Recalculate all tensors R0, J0, M0 and H0 and potential parameter contributions to R, J and M (but not H)"""
         assert self.problem
-        oldsetting=self.problem.use_custom_residual_jacobian
-        self.problem.use_custom_residual_jacobian=False # Set it to false to get the right matrices by elemental assembly
         t0=time.time()
 
+        # Everything this borrows is snapshotted BEFORE the try, and put back in the finally. The
+        # body zeroes the dofs, walks every global parameter, makes the time steppers steady and
+        # turns the custom residual off; it also does three heavy assemblies and a Hessian tensor
+        # build, any of which can throw. Before this was a try/finally, such a throw left the problem
+        # with zeroed dofs, a parameter set to whatever the sweep had reached, and the custom residual
+        # disabled - none of which says anything about what went wrong.
+        oldsetting=self.problem.use_custom_residual_jacobian
         dofs=self.problem.get_history_dofs(0) #store the dofs
-        self.problem.set_current_dofs([0.0]*len(dofs)) # zero dofs
-
-        ntstep=self.problem.ntime_stepper()
-        was_steady=[False]*ntstep
-        for i in range(ntstep):
-            ts=self.problem.time_stepper_pt(i)
-            was_steady[i]=ts.is_steady()
-            ts.make_steady()
-
         pnames=self.problem.get_global_parameter_names()
-        paramvals:dict[str,float]={}
-        self._param_values={}
-        self._param_contribs={}
-        needs_contrib:list[str]=[]
-        for pname in pnames:
-            paramvals[pname]=self.problem.get_global_parameter(pname).value
+        paramvals:dict[str,float]={pname:self.problem.get_global_parameter(pname).nondim_value for pname in pnames}
+
+        self.problem.use_custom_residual_jacobian=False # Set it to false to get the right matrices by elemental assembly
+        self.problem.set_current_dofs([0.0]*len(dofs)) # zero dofs
+        try:
+            with self.problem.steady_time_steppers():
+
+                # Half-filled if the body throws, but _tensor_cache_valid stays False below, so nothing
+                # reads them before the next successful pass overwrites them.
+                self._param_values={}
+                self._param_contribs={}
+                needs_contrib:list[str]=[]
         
-        for pname in pnames:
-            param=self.problem.get_global_parameter(pname)
-            if isinstance(self._cache_at_fixed_parameters,set):
-                if pname in self._cache_at_fixed_parameters:
-                    self._param_values[pname]=param.value
-                    continue
-            elif self._cache_at_fixed_parameters:
-                self._param_values[pname]=param.value
-                continue
-            param.value=0.0
-            needs_contrib.append(pname)
+                for pname in pnames:
+                    param=self.problem.get_global_parameter(pname)
+                    if isinstance(self._cache_at_fixed_parameters,set):
+                        if pname in self._cache_at_fixed_parameters:
+                            self._param_values[pname]=param.nondim_value
+                            continue
+                    elif self._cache_at_fixed_parameters:
+                        self._param_values[pname]=param.nondim_value
+                        continue
+                    param.nondim_value=0.0
+                    needs_contrib.append(pname)
             
 
-        t1=time.time()
-        print("UPDATING TENSOR CACHE")
-        self.problem._require_non_distributed("The multi-assembly tensor cache")
-        self._R0=numpy.array(self.problem.get_residuals()) #type:ignore # Initial residual
-        n, M_nzz, M_nr, M_val, M_ci, M_rs, J_nzz, J_nr, J_val, J_ci, J_rs = self.problem.assemble_eigenproblem_matrices(0.0) #type:ignore # Mass and zero Jacobian
-        self._M0=csr_matrix((M_val, M_ci, M_rs), shape=(n, n)).copy()	#type:ignore
-        self._J0=csr_matrix((J_val, J_ci, J_rs), shape=(n, n)).copy() #type:ignore                
-        self._J0.eliminate_zeros() #type:ignore
-        self._M0.eliminate_zeros() #type:ignore
-        self._J0.sort_indices() #type:ignore
-        self._M0.sort_indices() #type:ignore
-        self._M0._has_canonical_format=True
-        self._J0._has_canonical_format=True        
-        t2=time.time()
-        print("JACOBIAN AND MASS MATRIX DONE IN "+str(t2-t1)+" s")
-        print("ASSEMBLING HESSIAN TENSOR")
-        self._HTens=self.problem._assemble_hessian_tensor(False)        
-        print("PREPARE FOR HESSIAN VECTOR PRODUCT")
-        colinds,rowstart=self._HTens.finalize_for_vector_product()
-        tempvals=numpy.zeros((rowstart[-1],),dtype=numpy.float64) #type:ignore
-        self._HMat=csr_matrix((tempvals,colinds,rowstart),shape=self._J0.shape) #type:ignore
-        self._HMat._has_canonical_format=True #type:ignore
-        t3=time.time()
-        print("HESSIAN TENSOR DONE in "+str(t3-t2)+" s")
-        for pname in needs_contrib:
-            print("CALCULATING CONTRIBUTION OF PARAMTER "+pname)
-            self.problem._replace_RJM_by_param_deriv(pname,True)
-            dRdp:NPFloatArray=numpy.array(self.problem.get_residuals()) #type:ignore # Initial residual
-            n, M_nzz, M_nr, M_val, M_ci, M_rs, J_nzz, J_nr, J_val, J_ci, J_rs = self.problem.assemble_eigenproblem_matrices(0.0) #type:ignore # Mass and zero Jacobian
-            dMdp:csr_matrix=csr_matrix((M_val, M_ci, M_rs), shape=(n, n)).copy()	#type:ignore
-            dJdp:csr_matrix=csr_matrix((J_val, J_ci, J_rs), shape=(n, n)).copy() #type:ignore
-            dMdp.eliminate_zeros()
-            dJdp.eliminate_zeros()
-            dMdp.sort_indices()
-            dJdp.sort_indices()
-            dMdp._has_canonical_format=True
-            dJdp._has_canonical_format=True
-            self._param_contribs[pname]=(dRdp,dJdp,dMdp) #type:ignore
-            self.problem._replace_RJM_by_param_deriv(pname,False)
+                t1=time.time()
+                print("UPDATING TENSOR CACHE")
+                self.problem._require_non_distributed("The multi-assembly tensor cache")
+                self._R0=numpy.array(self.problem.get_residuals()) #type:ignore # Initial residual
+                n, M_nzz, M_nr, M_val, M_ci, M_rs, J_nzz, J_nr, J_val, J_ci, J_rs = self.problem.assemble_eigenproblem_matrices(0.0) #type:ignore # Mass and zero Jacobian
+                self._M0=csr_matrix((M_val, M_ci, M_rs), shape=(n, n)).copy()	#type:ignore
+                self._J0=csr_matrix((J_val, J_ci, J_rs), shape=(n, n)).copy() #type:ignore                
+                self._J0.eliminate_zeros() #type:ignore
+                self._M0.eliminate_zeros() #type:ignore
+                self._J0.sort_indices() #type:ignore
+                self._M0.sort_indices() #type:ignore
+                self._M0._has_canonical_format=True
+                self._J0._has_canonical_format=True        
+                t2=time.time()
+                print("JACOBIAN AND MASS MATRIX DONE IN "+str(t2-t1)+" s")
+                print("ASSEMBLING HESSIAN TENSOR")
+                self._HTens=self.problem._assemble_hessian_tensor(False)        
+                print("PREPARE FOR HESSIAN VECTOR PRODUCT")
+                colinds,rowstart=self._HTens.finalize_for_vector_product()
+                tempvals=numpy.zeros((rowstart[-1],),dtype=numpy.float64) #type:ignore
+                self._HMat=csr_matrix((tempvals,colinds,rowstart),shape=self._J0.shape) #type:ignore
+                self._HMat._has_canonical_format=True #type:ignore
+                t3=time.time()
+                print("HESSIAN TENSOR DONE in "+str(t3-t2)+" s")
+                for pname in needs_contrib:
+                    print("CALCULATING CONTRIBUTION OF PARAMTER "+pname)
+                    self.problem._replace_RJM_by_param_deriv(pname,True)
+                    dRdp:NPFloatArray=numpy.array(self.problem.get_residuals()) #type:ignore # Initial residual
+                    n, M_nzz, M_nr, M_val, M_ci, M_rs, J_nzz, J_nr, J_val, J_ci, J_rs = self.problem.assemble_eigenproblem_matrices(0.0) #type:ignore # Mass and zero Jacobian
+                    dMdp:csr_matrix=csr_matrix((M_val, M_ci, M_rs), shape=(n, n)).copy()	#type:ignore
+                    dJdp:csr_matrix=csr_matrix((J_val, J_ci, J_rs), shape=(n, n)).copy() #type:ignore
+                    dMdp.eliminate_zeros()
+                    dJdp.eliminate_zeros()
+                    dMdp.sort_indices()
+                    dJdp.sort_indices()
+                    dMdp._has_canonical_format=True
+                    dJdp._has_canonical_format=True
+                    self._param_contribs[pname]=(dRdp,dJdp,dMdp) #type:ignore
+                    self.problem._replace_RJM_by_param_deriv(pname,False)
 
-        self.problem.set_current_dofs(dofs) #type:ignore # restore dofs
+        finally:
+            self.problem.set_current_dofs(dofs) #type:ignore # restore dofs
+            for pname in pnames:
+                self.problem.get_global_parameter(pname).nondim_value=paramvals[pname]
+            self.problem.use_custom_residual_jacobian=oldsetting #reset setting
 
-        for i in range(ntstep):
-            if not was_steady[i]:
-                self.problem.time_stepper_pt(i).undo_make_steady()
-        
-        for pname in pnames:
-            self.problem.get_global_parameter(pname).value=paramvals[pname]
-
-        self.problem.use_custom_residual_jacobian=oldsetting #reset setting
         self._ndof=n
         self._tensor_cache_valid=True
 
@@ -305,7 +334,7 @@ class FixedMeshMaxQuadraticNonlinearAssembly(CustomAssemblyBase):
 
         for pname,oldval in self._param_values.items():
             param=self.problem.get_global_parameter(pname)
-            if param.value!=oldval:
+            if param.nondim_value!=oldval:
                 self._tensor_cache_valid=False
                 print("Invalidating Tensor cache, since parameter "+pname+" has changed. For often changing parameters, consider using cache_at_fixed_parameters=False or set a set of constant parameters")
                 break
@@ -339,7 +368,7 @@ class FixedMeshMaxQuadraticNonlinearAssembly(CustomAssemblyBase):
 
         for pname,contrib in self._param_contribs.items():
             param=self.problem.get_global_parameter(pname)
-            val=param.value
+            val=param.nondim_value
             vecR+=contrib[0]*val
             matJ+=contrib[1]*val #type:ignore
             matM+=contrib[2]*val #type:ignore

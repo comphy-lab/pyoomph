@@ -1,8 +1,8 @@
 from __future__ import annotations
 #  @file
-#  @author Christian Diddens <c.diddens@utwente.nl>
-#  @author Duarte Rocha <d.rocha@utwente.nl>
-#  @author Maxim de Wildt <m.dewildt@utwente.nl>
+#  @author Christian Diddens
+#  @author Duarte Rocha
+#  @author Maxim de Wildt
 #
 #  @section LICENSE
 #
@@ -99,7 +99,7 @@ class PeriodicDrivingResponse():
             self._omega_val_before_init=omega
         else:
             self._omega_val_before_init=None
-            self.omega_param.value=float(omega*self.problem.get_scaling("temporal"))
+            self.omega_param.nondim_value=float(omega*self.problem.get_scaling("temporal"))
 
     def get_driving_omega(self):
         """
@@ -108,7 +108,7 @@ class PeriodicDrivingResponse():
         if self._omega_val_before_init is not None:
             return self._omega_val_before_init
         else:
-            return self.omega_param.value/self.problem.get_scaling("temporal")
+            return self.omega_param.nondim_value/self.problem.get_scaling("temporal")
         
     def get_driving_frequency(self):
         """
@@ -174,22 +174,18 @@ class PeriodicDrivingResponse():
         """
         drivedofind,dtdrivedofind=self._find_driving_dofs()
         eigensolver=self.problem.get_eigen_solver()
-        ntstep=self.problem.ntime_stepper()
-        was_steady=[False]*ntstep
-        self.hopf_param.value=0.0
-        oldomega=self.omega_param.value
-        self.omega_param.value=1.0
-        for i in range(ntstep):
-            ts=self.problem.time_stepper_pt(i)
-            was_steady[i]=ts.is_steady()
-            ts.make_steady()
+        # Both parameters are restored, not just omega: hopf_param was set here and left at 0, which
+        # clobbers it for a caller that is Hopf-tracking on it (see activate_bifurcation_tracking below).
+        oldhopf=self.hopf_param.nondim_value
+        oldomega=self.omega_param.nondim_value
+        self.hopf_param.nondim_value=0.0
+        self.omega_param.nondim_value=1.0
         try:
-            n, M_nzz, M_nr, M_val, M_ci, M_rs, J_nzz, J_nr, J_val, J_ci, J_rs = self.problem.assemble_eigenproblem_matrices(0) #type:ignore
+            with self.problem.steady_time_steppers():
+                n, M_nzz, M_nr, M_val, M_ci, M_rs, J_nzz, J_nr, J_val, J_ci, J_rs = self.problem.assemble_eigenproblem_matrices(0) #type:ignore
         finally:
-            for i in range(ntstep):
-                if not was_steady[i]:
-                    self.problem.time_stepper_pt(i).undo_make_steady()
-            self.omega_param.value=oldomega
+            self.omega_param.nondim_value=oldomega
+            self.hopf_param.nondim_value=oldhopf
         # shape=(M_nr, n), not (n, n): M_nr is the LOCAL row count, and under --distribute it is smaller
         # than n. Passing (n,n) with a short indptr is what used to make this die inside scipy with
         # "index pointer size (3) should be (5)", three frames from the feature the user asked for.
@@ -225,7 +221,7 @@ class PeriodicDrivingResponse():
         """
         from ..generic.mpi import get_mpi_nproc,get_mpi_rank,mpi_allgather_vector
         n,nrow_local,first_row,parallel,matJ,matM,drivedofind,dtdrivedofind=pencil
-        omega=self.omega_param.value
+        omega=self.omega_param.nondim_value
         ntot=2*n+2
         last_rank=parallel and (get_mpi_rank()==get_mpi_nproc()-1)
 
@@ -276,8 +272,21 @@ class PeriodicDrivingResponse():
             # this branch is never taken -- get_parallel_row_split() reports parallel for any nproc>1 --
             # so unlike the old code there is no replicated solve_serial() to warn the gather path about.
             sol=b_local.copy()
-            la.solve_serial(1,ntot,fullmat.nnz,1,fullmat.data,fullmat.indices,fullmat.indptr,sol,0,1)
-            la.solve_serial(2,ntot,fullmat.nnz,1,fullmat.data,fullmat.indices,fullmat.indptr,sol,0,1)
+            # fullmat is the bordered response system, not the Jacobian: the two border rows and the
+            # two border columns are not each other's transpose, and the s*omega*M / omega*M blocks
+            # differ, so it is unsymmetric even where J and M are symmetric. Handing it to solve_serial
+            # unguarded lets the backends ask the JACOBIAN's symmetry proof about it, and a symmetric
+            # factorisation keeps only one triangle - see _solving_foreign_matrix().
+            #
+            # A safeguard rather than a fix for a reachable bug, measured rather than assumed: the
+            # _DrivingForResponse equations this class injects are themselves unsymmetric
+            # (dEQ_y/dd = -1 against dEQ_yp/ddp = omega**2), so _get_proven_matrix_symmetry answers
+            # False for every problem a PeriodicDrivingResponse is attached to and the verdict here is
+            # False today whether or not this guard is present. It is here because that is a property
+            # of the driving equations, not of this solve, and the solve is foreign either way.
+            with la._solving_foreign_matrix():
+                la.solve_serial(1,ntot,fullmat.nnz,1,fullmat.data,fullmat.indices,fullmat.indptr,sol,0,1)
+                la.solve_serial(2,ntot,fullmat.nnz,1,fullmat.data,fullmat.indices,fullmat.indptr,sol,0,1)
         else:
             first_block_row=2*first_row
             local=la.solve_python_built_distributed(ntot,nrow_block,first_block_row,fullmat,b_local)
@@ -384,17 +393,17 @@ class PeriodicDrivingResponse():
         else:
             v0=None
     
-        eigenfilter=lambda l : abs(numpy.real(l))<eigen_thresh and abs(numpy.imag(l)-self.omega_param.value)<eigen_thresh
+        eigenfilter=lambda l : abs(numpy.real(l))<eigen_thresh and abs(numpy.imag(l)-self.omega_param.nondim_value)<eigen_thresh
         if by_hopf_tracking: 
             if istracking:
                 # Solve at the new omega
                 self.problem.solve(max_newton_iterations=20)
             else:                       
-                self.problem.activate_bifurcation_tracking(self.hopf_param,"hopf",eigenvector=v0,omega=self.omega_param.value)
+                self.problem.activate_bifurcation_tracking(self.hopf_param,"hopf",eigenvector=v0,omega=self.omega_param.nondim_value)
                 self.problem.solve(max_newton_iterations=20)
         else:
             if self.problem.get_eigen_solver().idname=="slepc" and use_target:
-                self.problem.solve_eigenproblem(numeigen,v0=v0,filter=eigenfilter,target=complex(0,self.omega_param.value))
+                self.problem.solve_eigenproblem(numeigen,v0=v0,filter=eigenfilter,target=complex(0,self.omega_param.nondim_value))
             else:
                 self.problem.solve_eigenproblem(numeigen,v0=v0,filter=eigenfilter)
         foundeigen=len(self.problem.get_last_eigenvectors())
@@ -407,7 +416,7 @@ class PeriodicDrivingResponse():
         print("DTDRIVE",vfound[dtdrivedofind])
         eigenvects/=vfound[drivedofind]
         self.problem._last_eigenvectors=eigenvects
-        print("INFO",self.omega_param.value,eigenvects[0,drivedofind],eigenvects[0,dtdrivedofind])        
+        print("INFO",self.omega_param.nondim_value,eigenvects[0,drivedofind],eigenvects[0,dtdrivedofind])        
 
         return self.problem.get_last_eigenvectors()[0]       
         

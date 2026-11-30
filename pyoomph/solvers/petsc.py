@@ -1,8 +1,8 @@
 from __future__ import annotations
 #  @file
-#  @author Christian Diddens <c.diddens@utwente.nl>
-#  @author Duarte Rocha <d.rocha@utwente.nl>
-#  @author Maxim de Wildt <m.dewildt@utwente.nl>
+#  @author Christian Diddens
+#  @author Duarte Rocha
+#  @author Maxim de Wildt
 #
 #  @section LICENSE
 #
@@ -29,6 +29,7 @@ from __future__ import annotations
 from .generic import GenericLinearSystemSolver, GenericEigenSolver, EigenSolverWhich,DefaultMatrixType, SolverError
 from ..meshes.mesh import AnyMesh
 import atexit
+import contextlib
 import hashlib
 from collections import OrderedDict
 import petsc4py #type:ignore
@@ -927,7 +928,48 @@ class PETSCSolver(GenericLinearSystemSolver):
         self._aux_digest=None
 
     def solve_python_built_distributed(self,ntot:int,nrow_local:int,first_row:int,mat_local:Any,b_local:NPFloatArray)->NPFloatArray:
-        """Factorise a Python-assembled, row-distributed system on COMM_WORLD. See the base class.
+        """Factorise a Python-assembled, row-distributed system on COMM_WORLD. See the base class."""
+        with self._recording_a_foreign_matrix_solve():
+            self._aux_prepare(ntot,nrow_local,mat_local)
+            return self._aux_backsolve(b_local)
+
+    def solve_python_built_distributed_many(self,ntot:int,nrow_local:int,first_row:int,mat_local:Any,b_locals:"Sequence[NPFloatArray]")->"List[NPFloatArray]":
+        """Several right-hand sides against one factorisation. See the base class.
+
+        The operator is set up ONCE and then back-substituted against, so MUMPS does one numeric
+        factorisation rather than one per right-hand side. The base class's digest-based reuse would
+        keep the SYMBOLIC analysis across a loop of single solves but not the numeric factors: every
+        single solve re-assembles the Mat, which marks it changed and makes the KSP refactorise.
+        """
+        with self._recording_a_foreign_matrix_solve():
+            self._aux_prepare(ntot,nrow_local,mat_local)
+            return [self._aux_backsolve(b) for b in b_locals]
+
+    @contextlib.contextmanager
+    def _recording_a_foreign_matrix_solve(self)->"Iterator[None]":
+        """_solving_foreign_matrix(), plus the diagnostic the _aux_ path would otherwise never write.
+
+        The auxiliary KSP is a plain LU and never asks _use_symmetric_factorisation_now(), so the
+        ANSWER on this path is right with or without the gate -- that is what the base class's
+        _solving_foreign_matrix() docstring means by "unaffected either way", and it still holds.
+
+        What does not hold is last_symmetry_decision. It is written only inside that predicate, so
+        leaving the predicate uncalled leaves the attribute describing the PREVIOUS Newton solve: on
+        a problem with a symmetric Jacobian it reads "jacobian proven symmetric" immediately after a
+        foreign solve that was nothing of the kind. The attribute is meant to mean the same thing
+        whichever backend is active -- see the same argument in spectra.py's symmetry bookkeeping --
+        so the predicate is called here purely to record the verdict. Inside the gate it can only
+        return False, and nothing on this path acts on the return value.
+
+        Deliberately NOT inside _aux_prepare(): that method must stay clear of the symmetry verdict
+        altogether, which tests/test_foreign_matrix_symmetry.py asserts against its source.
+        """
+        with self._solving_foreign_matrix():
+            self._use_symmetric_factorisation_now()
+            yield
+
+    def _aux_prepare(self,ntot:int,nrow_local:int,mat_local:Any)->None:
+        """Put the auxiliary Mat/KSP in place for this system, reusing the pattern when it has not moved.
 
         The Mat, KSP and vectors live in slots of their OWN (``_aux_*``), never in self.petsc_mat /
         self.ksp. Those hold the Newton solve's factorisation, and a caller that interleaves the two --
@@ -977,7 +1019,51 @@ class PETSCSolver(GenericLinearSystemSolver):
                     pc.setFactorSolverType(pkg) #type:ignore
                 elif hasattr(pc,"setFactorSolverPackage"):
                     pc.setFactorSolverPackage(pkg) #type:ignore
+            if pkg=="mumps":
+                # ICNTL(24)=1, null-pivot detection, set DIRECTLY on the factor rather than through
+                # the options database: skipping setFromOptions() above (deliberately, see the comment
+                # there) also skips use_mumps()'s mat_mumps_icntl_24, so a system solved on THIS path
+                # never got it. A bordered system's scalar rows have no diagonal entry by construction
+                # -- a fold's normalisation row and parameter column meet at a structural hole,
+                # dev_docs/mpi_augmented_systems.md section 5 -- which is exactly the shape
+                # use_mumps() sets the flag for: MUMPS plans its elimination from the structure, meets
+                # a zero pivot, and with detection off divides by it and returns a silently wrong
+                # answer. ICNTL(6)=5 is the scaling use_mumps() asks for alongside.
+                #
+                # Honest about what is measured: this was added while chasing the Python FoldTracker's
+                # slow convergence under --distribute and did NOT change it (identical residuals, to
+                # every digit), so that is a different defect. It is kept because the gap it closes is
+                # real and independent -- this path demonstrably did not see use_mumps()'s settings --
+                # and because tests/test_mpi_bordered_solve.py exercises it. No case is known in which
+                # it currently changes an answer.
+                #
+                # One candidate for that other defect has since been found and ruled out, so nobody
+                # need chase it twice: the generic (non-PETSc) Python-built entry points used to route
+                # a caller's own matrix through the JACOBIAN's symmetry proof and silently discard its
+                # lower triangle (now gated by _solving_foreign_matrix(), see
+                # tests/test_foreign_matrix_symmetry.py). It cannot be this one. Measured on the Bratu
+                # fold with the Python FoldTracker installed: the verdict is already False the moment a
+                # custom assembler is there ("augmented/custom assembly"), at every factorisation of
+                # the tracked solve -- so the symmetric path was never taken during fold tracking, with
+                # any backend. And this path has its own _aux_ KSP, which never consults the verdict at
+                # all.
+                pc.setUp() #type:ignore
+                try:
+                    F=pc.getFactorMatrix() #type:ignore
+                    F.setMumpsIcntl(6,5) #type:ignore
+                    F.setMumpsIcntl(24,1) #type:ignore
+                except Exception as e:
+                    # Not fatal: an older petsc4py without setMumpsIcntl still solves, just without
+                    # null-pivot detection, so say so once rather than failing the solve.
+                    if not getattr(PETSCSolver,"_aux_icntl_warned",False):
+                        PETSCSolver._aux_icntl_warned=True
+                        print("pyoomph: could not set MUMPS ICNTL(24) on the auxiliary factorisation ("+
+                              str(e)+"). A bordered system with an empty scalar diagonal may be solved "
+                              "inaccurately; a Newton solve on it would converge slowly rather than fail.")
             self._aux_digest=digest
+
+    def _aux_backsolve(self,b_local:NPFloatArray)->NPFloatArray:
+        """One back-substitution against whatever _aux_prepare() last set up."""
         self._aux_b.getArray()[:]=numpy.asarray(b_local,dtype=numpy.float64) #type:ignore
         self._aux_ksp.solve(self._aux_b,self._aux_x) #type:ignore
         reason=int(self._aux_ksp.getConvergedReason()) #type:ignore
@@ -989,7 +1075,25 @@ class PETSCSolver(GenericLinearSystemSolver):
         arr=self._aux_x.getArray() #type:ignore
         # Real system; on a complex PETSc build the imaginary part is pure round-off. Dropped
         # explicitly rather than by a numpy ComplexWarning, as in solve_serial.
-        return numpy.ascontiguousarray(arr.real if arr.dtype.kind=="c" else arr,dtype=numpy.float64)
+        #
+        # COPIED, and that is load-bearing. getArray() hands back the Vec's OWN buffer, and
+        # numpy.ascontiguousarray copies only when it has to -- for the already-contiguous float64
+        # array of a real PETSc build it returns that same buffer. solve_python_built_distributed_many
+        # calls this once per right-hand side against one factorisation, so every element of the list
+        # it returned was an alias of this one Vec and they all held the LAST solution. A caller
+        # asking for k right-hand sides silently got the k-th answer k times.
+        #
+        # What that cost: LyapunovExponentCalculator asks for k perturbations at once, so all k came
+        # back identical, the Gram-Schmidt sweep then orthogonalised round-off noise, and the
+        # exponents were garbage until a norm came out exactly 0 and turned every later value into
+        # NaN. It is why tests/test_mpi_lyapunov.py failed in EVERY regime including serial, and why
+        # Temporal_ODEs/lorenz_lyapunov.py wrote a file of NaN under mpirun while a plain serial run
+        # -- which does not use this solver - was fine.
+        #
+        # The single-right-hand-side entry point was exposed too, more quietly: its result aliased a
+        # buffer that the next solve overwrites. numpy.array(...,copy=True) is what the KSP path at
+        # the top of this file already does with self.x.getArray(), for the same reason.
+        return numpy.array(arr.real if arr.dtype.kind=="c" else arr,dtype=numpy.float64,copy=True)
 
     def _aux_factor_package(self)->str | None:
         """The direct-solver package to factorise an auxiliary system with, or None for PETSc's own.

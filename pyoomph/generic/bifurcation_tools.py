@@ -1,8 +1,8 @@
 from __future__ import annotations
 #  @file
-#  @author Christian Diddens <c.diddens@utwente.nl>
-#  @author Duarte Rocha <d.rocha@utwente.nl>
-#  @author Maxim de Wildt <m.dewildt@utwente.nl>
+#  @author Christian Diddens
+#  @author Duarte Rocha
+#  @author Maxim de Wildt
 #
 #  @section LICENSE
 #
@@ -35,7 +35,7 @@ from ..typings import *
 from .. import _pyoomph_core as _pyoomph
 import numpy,scipy
 from .assembly import CustomAssemblyBase
-from ..solvers.generic import DefaultMatrixType
+from ..solvers.generic import DefaultMatrixType,zero_csr_rows,csr_rows_to_identity
 
 from scipy.sparse import csr_matrix      
 
@@ -187,387 +187,403 @@ def get_hopf_lyapunov_coefficient(problem:Problem,param:GlobalParameter | str,FD
     
         
     
-    ntstep=problem.ntime_stepper()
-    was_steady=[False]*ntstep
-    for i in range(ntstep):
-        ts=problem.time_stepper_pt(i)
-        was_steady[i]=ts.is_steady()
-        ts.make_steady()
+    with problem.steady_time_steppers():
     
 
 
-    # Compressed sparse ROW, per the binding's own docstring ("both matrices in local compressed
-    # sparse row (CSR) format"), so (values, column_index, row_start) is the csr_matrix argument order
-    # and A/M come out un-transposed. A=-J because J=dR/dU while the pencil below is A q = i*omega*M q.
-    #
-    # Under --distribute each rank assembles only its own row block, and everything below -- the
-    # transposes, the two sparse solves, the dot products -- needs the whole square matrix. It is
-    # ALLgathered rather than gathered to rank 0, so that every rank runs the whole routine in
-    # lockstep: nodalf(), d2f() and d3f() go through set_current_dofs() and get_residuals(), which are
-    # collective, so doing this on rank 0 alone would deadlock rather than merely be slow.
-    n, M_nzz, M_nr, M_val, M_ci, M_rs, J_nzz, J_nr, J_val, J_ci, J_rs = problem.assemble_eigenproblem_matrices(0) #type:ignore
-    M=csr_matrix((M_val, M_ci, M_rs), shape=(M_nr, n))
-    A=csr_matrix((-J_val, J_ci, J_rs), shape=(J_nr, n))
-    if M.shape[0]!=n or A.shape[0]!=n:
-        M,A=_allgather_square(problem,M,n),_allgather_square(problem,A,n)
-    AT=A.transpose().tocsr()
-    MT=M.transpose().tocsr()
+        # Compressed sparse ROW, per the binding's own docstring ("both matrices in local compressed
+        # sparse row (CSR) format"), so (values, column_index, row_start) is the csr_matrix argument order
+        # and A/M come out un-transposed. A=-J because J=dR/dU while the pencil below is A q = i*omega*M q.
+        #
+        # Under --distribute each rank assembles only its own row block, and everything below -- the
+        # transposes, the two sparse solves, the dot products -- needs the whole square matrix. It is
+        # ALLgathered rather than gathered to rank 0, so that every rank runs the whole routine in
+        # lockstep: nodalf(), d2f() and d3f() go through set_current_dofs() and get_residuals(), which are
+        # collective, so doing this on rank 0 alone would deadlock rather than merely be slow.
+        n, M_nzz, M_nr, M_val, M_ci, M_rs, J_nzz, J_nr, J_val, J_ci, J_rs = problem.assemble_eigenproblem_matrices(0) #type:ignore
+        M=csr_matrix((M_val, M_ci, M_rs), shape=(M_nr, n))
+        A=csr_matrix((-J_val, J_ci, J_rs), shape=(J_nr, n))
+        if M.shape[0]!=n or A.shape[0]!=n:
+            M,A=_allgather_square(problem,M,n),_allgather_square(problem,A,n)
+        AT=A.transpose().tocsr()
+        MT=M.transpose().tocsr()
     
-    if omega is None or q is None:
-        if verbose:
-            print("Solving for omega and q")
-        eval,evect,_,_=problem.get_eigen_solver().solve(2,custom_J_and_M=(A,M),**eigensolve_kwargs)                    
-        omega0=numpy.imag(eval[0])
-        if omega0<0:
-            omega0=-omega0
-            qR=numpy.real(evect[1])
-            qI=numpy.imag(evect[1])
+        if omega is None or q is None:
+            if verbose:
+                print("Solving for omega and q")
+            eval,evect,_,_=problem.get_eigen_solver().solve(2,custom_J_and_M=(A,M),**eigensolve_kwargs)                    
+            omega0=numpy.imag(eval[0])
+            if omega0<0:
+                omega0=-omega0
+                qR=numpy.real(evect[1])
+                qI=numpy.imag(evect[1])
+            else:
+                qR=numpy.real(evect[0])
+                qI=numpy.imag(evect[0])
         else:
-            qR=numpy.real(evect[0])
-            qI=numpy.imag(evect[0])
-    else:
-        qR=numpy.real(q)
-        qI=numpy.imag(q)
-        omega0=omega
-    qdenom=numpy.dot(qR,qR)+numpy.dot(qI,qI)
-    qR/=numpy.sqrt(qdenom)
-    qI/=numpy.sqrt(qdenom)
+            qR=numpy.real(q)
+            qI=numpy.imag(q)
+            omega0=omega
+        qdenom=numpy.dot(qR,qR)+numpy.dot(qI,qI)
+        qR/=numpy.sqrt(qdenom)
+        qI/=numpy.sqrt(qdenom)
     
-    if numpy.amax(numpy.abs(A@qR+omega0*M@qI))>1e-7 or numpy.amax(numpy.abs(-omega0*M@qR+A@qI))>1e-7:
-        if verbose:
-            print("Given q does not fulfill the eigenvector equation. Resolving it.")
-        esolv_kwargs=eigensolve_kwargs.copy()
-        if not esolver.supports_complex_target():
-            # Both the target and the shift below are +-i*omega0; a real build silently keeps only
-            # their real parts (a ComplexWarning, nothing more) and then shift-inverts around ~0,
-            # which returns some other mode entirely. Nothing here can work around that, unlike the
-            # adjoint below, so say what is wrong rather than carry on with the wrong q.
-            raise RuntimeError("Re-solving for the Hopf eigenvector needs an eigensolver that can "
-                               "target a COMPLEX value. This one cannot (a real PETSc/SLEPc build "
-                               "would silently drop the imaginary part). Pass a q that satisfies the "
-                               "eigenvector equation, or use a complex PETSc/SLEPc build.")
-        esolv_kwargs["target"]=1j*omega0
-        eval,evects,_,_=problem.get_eigen_solver().solve(1,custom_J_and_M=(A,M),**esolv_kwargs,shift=(1j+omega_epsilon)*omega0,v0=None if q is None else numpy.array(q),sort=False,quiet=False)
-        #for ev,evec in zip(eval,evects):
-        #    print("EVAL",ev)
-        #    #evec=numpy.conjugate(evec)
-        #    print(numpy.amax(numpy.abs(-A@evec+ev*M@evec)))
-        #    print(numpy.amax(numpy.abs(A@numpy.real(evec)+numpy.imag(ev)*M@numpy.imag(evec))))
-        #    print(numpy.amax(numpy.abs(-numpy.imag(ev)*M@numpy.real(evec)+A@numpy.imag(evec))))
-        omega0=numpy.imag(eval[0])
-        if omega0<0:
-            omega0=-omega0
-            qR=numpy.real(evects[0])
-            qI=-numpy.imag(evects[0])
-        else:
-            qR=numpy.real(evects[0])
-            qI=numpy.imag(evects[0])
+        if numpy.amax(numpy.abs(A@qR+omega0*M@qI))>1e-7 or numpy.amax(numpy.abs(-omega0*M@qR+A@qI))>1e-7:
+            if verbose:
+                print("Given q does not fulfill the eigenvector equation. Resolving it.")
+            esolv_kwargs=eigensolve_kwargs.copy()
+            if not esolver.supports_complex_target():
+                # Both the target and the shift below are +-i*omega0; a real build silently keeps only
+                # their real parts (a ComplexWarning, nothing more) and then shift-inverts around ~0,
+                # which returns some other mode entirely. Nothing here can work around that, unlike the
+                # adjoint below, so say what is wrong rather than carry on with the wrong q.
+                raise RuntimeError("Re-solving for the Hopf eigenvector needs an eigensolver that can "
+                                   "target a COMPLEX value. This one cannot (a real PETSc/SLEPc build "
+                                   "would silently drop the imaginary part). Pass a q that satisfies the "
+                                   "eigenvector equation, or use a complex PETSc/SLEPc build.")
+            esolv_kwargs["target"]=1j*omega0
+            eval,evects,_,_=problem.get_eigen_solver().solve(1,custom_J_and_M=(A,M),**esolv_kwargs,shift=(1j+omega_epsilon)*omega0,v0=None if q is None else numpy.array(q),sort=False,quiet=False)
+            #for ev,evec in zip(eval,evects):
+            #    print("EVAL",ev)
+            #    #evec=numpy.conjugate(evec)
+            #    print(numpy.amax(numpy.abs(-A@evec+ev*M@evec)))
+            #    print(numpy.amax(numpy.abs(A@numpy.real(evec)+numpy.imag(ev)*M@numpy.imag(evec))))
+            #    print(numpy.amax(numpy.abs(-numpy.imag(ev)*M@numpy.real(evec)+A@numpy.imag(evec))))
+            omega0=numpy.imag(eval[0])
+            if omega0<0:
+                omega0=-omega0
+                qR=numpy.real(evects[0])
+                qI=-numpy.imag(evects[0])
+            else:
+                qR=numpy.real(evects[0])
+                qI=numpy.imag(evects[0])
         
-        #print("AFTER SETTING")    
-        #print(numpy.amax(numpy.abs(-A@(qR+1j*qI)+1j*omega0*M@(qR+1j*qI))))
-        #print(numpy.amax(numpy.abs(A@qR+omega0*M@qI)))
-        #print(numpy.amax(numpy.abs(-omega0*M@qR+A@qI)))
+            #print("AFTER SETTING")    
+            #print(numpy.amax(numpy.abs(-A@(qR+1j*qI)+1j*omega0*M@(qR+1j*qI))))
+            #print(numpy.amax(numpy.abs(A@qR+omega0*M@qI)))
+            #print(numpy.amax(numpy.abs(-omega0*M@qR+A@qI)))
         
-    if numpy.abs(numpy.dot(qR,qI))>1e-7:
-        # Try to rotate it
-        tmp=HopfTracker(problem,param,eigenvector=qR+1j*qI,omega=omega0)
-        q=tmp.eigenvector
-        qR=numpy.real(q)
-        qI=numpy.imag(q)
-        if verbose:
-            print("After rotation, dot product is",numpy.dot(qR,qI))
         if numpy.abs(numpy.dot(qR,qI))>1e-7:
-            raise ValueError("qR and qI are not orthogonal, i.e. the dot product is not zero, but {}. This is likely an issue with the eigenvalue solver. Please check the eigenvalue solver settings.".format(numpy.dot(qR,qI)))
-    q_resolved=qR+1j*qI # q (the parameter) might still be None from the caller/auto-solve above; qR/qI are always resolved by this point
+            # Try to rotate it
+            tmp=HopfTracker(problem,param,eigenvector=qR+1j*qI,omega=omega0)
+            q=tmp.eigenvector
+            qR=numpy.real(q)
+            qI=numpy.imag(q)
+            if verbose:
+                print("After rotation, dot product is",numpy.dot(qR,qI))
+            if numpy.abs(numpy.dot(qR,qI))>1e-7:
+                raise ValueError("qR and qI are not orthogonal, i.e. the dot product is not zero, but {}. This is likely an issue with the eigenvalue solver. Please check the eigenvalue solver settings.".format(numpy.dot(qR,qI)))
+        q_resolved=qR+1j*qI # q (the parameter) might still be None from the caller/auto-solve above; qR/qI are always resolved by this point
 
-    esolv_kwargs=eigensolve_kwargs.copy()
-    # 'or' here used to mean that asking for the Hopf tracker selected the eigensolver instead.
-    # supports_COMPLEX_target: the adjoint is the one at -i*omega0, and a real PETSc/SLEPc build
-    # answers supports_target() and then truncates that target to 0. The HopfTracker route below needs
-    # no complex arithmetic at all, so it is what a real build should take.
-    if esolver.supports_complex_target() and not use_hopf_tracker_for_adjoint:
-        esolv_kwargs["target"]=-1j*omega0
-        evalT,evectT,_,_=problem.get_eigen_solver().solve(1,custom_J_and_M=(AT,MT),**esolv_kwargs,shift=-(1j+omega_epsilon)*omega0,v0=numpy.conjugate(q_resolved),sort=False,quiet=False)   # TODO: Is MT right here?                  #type:ignore
-    else:
-        # The Python custom assembler, which throws from
-        # sparse_assemble_row_or_column_compressed_base_problem the moment there is more than one rank
-        # (dev_docs/mpi_augmented_systems.md Part II). Say so here rather than there.
-        problem._require_non_distributed("Computing the Hopf adjoint through the Python HopfTracker "
-                                         "(the eigensolver route needs a solver supporting a target, e.g. SLEPc)")
-        problem.deactivate_bifurcation_tracking()        
-        problem.set_custom_assembler(HopfTracker(problem,param.get_name(),numpy.conjugate(q_resolved),omega=-omega0,left_eigenvector=True,eigenscale=1))
-        problem.solve()
-        evalT=problem.get_last_eigenvalues()
-        evectT=problem.get_last_eigenvectors()
-        # evalT is an array; comparing the whole of it against a scalar raises. Only the mode we are
-        # after matters, and we want the one at -i*omega0.
-        if numpy.imag(evalT[0])*omega0>0:
-            evalT=-evalT
-            evectT=numpy.conjugate(evectT)        
-        problem.set_custom_assembler(None)
+        esolv_kwargs=eigensolve_kwargs.copy()
+        # 'or' here used to mean that asking for the Hopf tracker selected the eigensolver instead.
+        # supports_COMPLEX_target: the adjoint is the one at -i*omega0, and a real PETSc/SLEPc build
+        # answers supports_target() and then truncates that target to 0. The HopfTracker route below needs
+        # no complex arithmetic at all, so it is what a real build should take.
+        if esolver.supports_complex_target() and not use_hopf_tracker_for_adjoint:
+            esolv_kwargs["target"]=-1j*omega0
+            evalT,evectT,_,_=problem.get_eigen_solver().solve(1,custom_J_and_M=(AT,MT),**esolv_kwargs,shift=-(1j+omega_epsilon)*omega0,v0=numpy.conjugate(q_resolved),sort=False,quiet=False)   # TODO: Is MT right here?                  #type:ignore
+        else:
+            # No longer refused under mpirun. The two reasons this used to give were both wrong or
+            # outdated: the multi-assembly does not throw for nproc>1 any more (that was B1, now going
+            # through oomph's parallel_sparse_assemble), and the branch this needs -- HopfTracker with
+            # left_eigenvector=True -- works in every regime now that the backend can transpose onto a
+            # given layout (LinearAlgebraBackend.transpose_onto).
+            #
+            # It is still the slower of the two routes under MPI, because that transpose replicates: the
+            # eigensolver branch above is taken whenever the solver supports a complex target, and
+            # should be preferred. That is a performance note, not a refusal.
+            # Save the parameter across this route, and not as housekeeping: HopfTracker holds the
+            # PARAMETER as an unknown of its augmented system, so the solve below moves it. The adjoint
+            # problem converges to a parameter value that differs from the primal tracker's by about the
+            # Newton tolerance, and nothing downstream puts it back - the dofs are restored by the
+            # set_current_dofs(u) calls further down, the parameter was not. Everything after this point
+            # then works from a Hopf parameter that is slightly off: the "old" the dmu/dparam finite
+            # difference restores to, and the eps**2 step Problem.switch_to_hopf_orbit() takes from here.
+            #
+            # Measured on the Hopf normal form of tests/hopf_lyapunov_worker.py: the tracker converges mu
+            # to -1.4e-17, this solve left it at -4.92e-10, and the emerging orbit was placed at
+            # mu = eps**2 - 4.9e-10 instead of eps**2 - caught by
+            # tests/test_hopf_lyapunov.py::test_orbit_matches_the_exact_limit_cycle.
+            #
+            # Only THIS branch was affected, which is why that suite is green wherever the eigensolver
+            # can target a complex eigenvalue (the route above, which installs no tracker) and was red on
+            # a plain wheel, where this one is taken. Commit 9df3a002 made these tests run there on
+            # purpose; this is the defect that exposed.
+            param_at_hopf=param.nondim_value
+            problem.deactivate_bifurcation_tracking()        
+            problem.set_custom_assembler(HopfTracker(problem,param.get_name(),numpy.conjugate(q_resolved),omega=-omega0,left_eigenvector=True,eigenscale=1))
+            problem.solve()
+            evalT=problem.get_last_eigenvalues()
+            evectT=problem.get_last_eigenvectors()
+            # evalT is an array; comparing the whole of it against a scalar raises. Only the mode we are
+            # after matters, and we want the one at -i*omega0.
+            if numpy.imag(evalT[0])*omega0>0:
+                evalT=-evalT
+                evectT=numpy.conjugate(evectT)        
+            problem.set_custom_assembler(None)
+            # ...and put it back, before anything reads it as "the Hopf parameter".
+            param.nondim_value=param_at_hopf
         
-        #raise RuntimeError("Eigenvalue solver does not support target. Please use a different eigenvalue solver.")
-    #print("GOT",evalT,evectT)
-    #print("Omega0",omega0)
-    if numpy.imag(evalT[0])<0 and numpy.abs(numpy.imag(evalT[0])+omega0)<1e-3:                    
-        #print("Omega0'[0]",numpy.imag(evalT[0]))
-        pR=numpy.real(evectT[0])
-        pI=numpy.imag(evectT[0])
-        #print("Omega0 for q",omega0,"and for p",numpy.imag(evalT[0]),"sum",numpy.imag(evalT[0])+omega0)
-        #print("Precheck: P Matrix equations (should be zero)")
-        #print(numpy.amax(AT@pR-omega0*MT@pI))
-        #print(numpy.amax(omega0*MT@pR+AT@pI))
-    else:
-        print("For omega0=",omega0,"we found ",numpy.imag(evalT[0]))
-        raise ValueError("Could not find the correct eigenvector. This is likely an issue with the eigenvalue solver. Please check the eigenvalue solver settings.")
+            #raise RuntimeError("Eigenvalue solver does not support target. Please use a different eigenvalue solver.")
+        #print("GOT",evalT,evectT)
+        #print("Omega0",omega0)
+        if numpy.imag(evalT[0])<0 and numpy.abs(numpy.imag(evalT[0])+omega0)<1e-3:                    
+            #print("Omega0'[0]",numpy.imag(evalT[0]))
+            pR=numpy.real(evectT[0])
+            pI=numpy.imag(evectT[0])
+            #print("Omega0 for q",omega0,"and for p",numpy.imag(evalT[0]),"sum",numpy.imag(evalT[0])+omega0)
+            #print("Precheck: P Matrix equations (should be zero)")
+            #print(numpy.amax(AT@pR-omega0*MT@pI))
+            #print(numpy.amax(omega0*MT@pR+AT@pI))
+        else:
+            print("For omega0=",omega0,"we found ",numpy.imag(evalT[0]))
+            raise ValueError("Could not find the correct eigenvector. This is likely an issue with the eigenvalue solver. Please check the eigenvalue solver settings.")
 
-    #p=MT@(pR+pI*1j)
-    #pR=numpy.real(p) 
-    #pI=numpy.imag(p)
-    #print("EIGENGL",-1j*omega0*(MT*p)-AT*p)
-    #print("qR",qR)
-    #print("qI",qI)
-    #print("pR",pR)
-    #print("pI",pI)
-    
-    # XXX Here is the generalization of the code with mass matrix
-    Mq=M@(qR+qI*1j)
-    MqR=numpy.real(Mq)
-    MqI=numpy.imag(Mq)
-    #print("<p,Mq>",numpy.vdot(pR+1j*pI,M@(qR+1j*qI)))
-    #print("<p,Mq*>",numpy.vdot(pR+1j*pI,M@(qR-1j*qI)))
-    #exit()
-    #theta=numpy.angle(numpy.dot(pR,qR)+numpy.dot(pI,qI)+(numpy.dot(pR,qI)-numpy.dot(pI,qR))*1j); 
-    theta=numpy.angle(numpy.dot(pR,MqR)+numpy.dot(pI,MqI)+(numpy.dot(pR,MqI)-numpy.dot(pI,MqR))*1j); 
-    p=(pR+pI*1j)*numpy.exp(1j*theta)
-    pR=numpy.real(p) 
-    pI=numpy.imag(p)
-    pnorm=numpy.dot(pR,MqR)+numpy.dot(pI,MqI)
-    if numpy.abs(pnorm)<1e-10:
-        # <p,Mq> is what the whole projection rests on: z=<p,Mx> is only a coordinate if it is 1.
-        # Near-zero means the adjoint the eigensolver returned does not pair with q -- usually the
-        # wrong mode of the conjugate pair -- and dividing by it produces a confident wrong answer.
-        raise ValueError("The adjoint eigenvector does not pair with the eigenvector: <p,Mq>={:.3e} is "
-                         "essentially zero, so it cannot be normalised to 1. This is usually the "
-                         "eigensolver returning the wrong member of the conjugate pair; check its "
-                         "settings, or pass a better omega/q.".format(pnorm))
-    pR=pR/pnorm
-    pI=pI/pnorm
-    
-    # Every one of these must be zero for the projection to mean anything, and a wrong adjoint gives
-    # a confidently wrong coefficient rather than a failure -- so they are checked, not just printed.
-    # The abs() matters: amax() of a large NEGATIVE residual passes any positive threshold.
-    checks={
-        "A*qR + omega0*M*qI":   numpy.amax(numpy.abs(A@qR+omega0*M@qI)),
-        "A*qI - omega0*M*qR":   numpy.amax(numpy.abs(A@qI-omega0*M@qR)),
-        "AT*pR - omega0*MT*pI": numpy.amax(numpy.abs(AT@pR-omega0*MT@pI)),
-        "AT*pI + omega0*MT*pR": numpy.amax(numpy.abs(AT@pI+omega0*MT@pR)),
-        "<q,q> - 1":            numpy.abs(numpy.dot(qR,qR)+numpy.dot(qI,qI)-1),
-        "<qR,qI>":              numpy.abs(numpy.dot(qR,qI)),
-        "Re<p,Mq> - 1":         numpy.abs(numpy.dot(pR,MqR)+numpy.dot(pI,MqI)-1),
-        # <p,Mq*>=0 is automatic for omega0!=0 (p and q* belong to different eigenvalues of the
-        # pencil), so this one is a consistency check on the solver rather than a constraint.
-        "Im<p,Mq>":             numpy.abs(numpy.dot(pR,MqI)-numpy.dot(pI,MqR)),
-    }
-    if verbose:
-        print("Step 1: eigenvector/adjoint residuals (all should be zero)")
-        for name,val in checks.items():
-            print("   {:24s} {:.3e}".format(name,val))
-    worst=max(checks.items(),key=lambda kv:kv[1])
-    if worst[1]>residual_tolerance:
-        print("WARNING: the Hopf eigenvector/adjoint pair is only satisfied to {:.3e} ({}); the first "
-              "Lyapunov coefficient will be correspondingly inaccurate".format(worst[1],worst[0]))
-        #exit()
-        #print("THIS gives:")
+        #p=MT@(pR+pI*1j)
+        #pR=numpy.real(p) 
+        #pI=numpy.imag(p)
+        #print("EIGENGL",-1j*omega0*(MT*p)-AT*p)
         #print("qR",qR)
         #print("qI",qI)
         #print("pR",pR)
         #print("pI",pI)
     
+        # XXX Here is the generalization of the code with mass matrix
+        Mq=M@(qR+qI*1j)
+        MqR=numpy.real(Mq)
+        MqI=numpy.imag(Mq)
+        #print("<p,Mq>",numpy.vdot(pR+1j*pI,M@(qR+1j*qI)))
+        #print("<p,Mq*>",numpy.vdot(pR+1j*pI,M@(qR-1j*qI)))
+        #exit()
+        #theta=numpy.angle(numpy.dot(pR,qR)+numpy.dot(pI,qI)+(numpy.dot(pR,qI)-numpy.dot(pI,qR))*1j); 
+        theta=numpy.angle(numpy.dot(pR,MqR)+numpy.dot(pI,MqI)+(numpy.dot(pR,MqI)-numpy.dot(pI,MqR))*1j); 
+        p=(pR+pI*1j)*numpy.exp(1j*theta)
+        pR=numpy.real(p) 
+        pI=numpy.imag(p)
+        pnorm=numpy.dot(pR,MqR)+numpy.dot(pI,MqI)
+        if numpy.abs(pnorm)<1e-10:
+            # <p,Mq> is what the whole projection rests on: z=<p,Mx> is only a coordinate if it is 1.
+            # Near-zero means the adjoint the eigensolver returned does not pair with q -- usually the
+            # wrong mode of the conjugate pair -- and dividing by it produces a confident wrong answer.
+            raise ValueError("The adjoint eigenvector does not pair with the eigenvector: <p,Mq>={:.3e} is "
+                             "essentially zero, so it cannot be normalised to 1. This is usually the "
+                             "eigensolver returning the wrong member of the conjugate pair; check its "
+                             "settings, or pass a better omega/q.".format(pnorm))
+        pR=pR/pnorm
+        pI=pI/pnorm
+    
+        # Every one of these must be zero for the projection to mean anything, and a wrong adjoint gives
+        # a confidently wrong coefficient rather than a failure -- so they are checked, not just printed.
+        # The abs() matters: amax() of a large NEGATIVE residual passes any positive threshold.
+        checks={
+            "A*qR + omega0*M*qI":   numpy.amax(numpy.abs(A@qR+omega0*M@qI)),
+            "A*qI - omega0*M*qR":   numpy.amax(numpy.abs(A@qI-omega0*M@qR)),
+            "AT*pR - omega0*MT*pI": numpy.amax(numpy.abs(AT@pR-omega0*MT@pI)),
+            "AT*pI + omega0*MT*pR": numpy.amax(numpy.abs(AT@pI+omega0*MT@pR)),
+            "<q,q> - 1":            numpy.abs(numpy.dot(qR,qR)+numpy.dot(qI,qI)-1),
+            "<qR,qI>":              numpy.abs(numpy.dot(qR,qI)),
+            "Re<p,Mq> - 1":         numpy.abs(numpy.dot(pR,MqR)+numpy.dot(pI,MqI)-1),
+            # <p,Mq*>=0 is automatic for omega0!=0 (p and q* belong to different eigenvalues of the
+            # pencil), so this one is a consistency check on the solver rather than a constraint.
+            "Im<p,Mq>":             numpy.abs(numpy.dot(pR,MqI)-numpy.dot(pI,MqR)),
+        }
+        if verbose:
+            print("Step 1: eigenvector/adjoint residuals (all should be zero)")
+            for name,val in checks.items():
+                print("   {:24s} {:.3e}".format(name,val))
+        worst=max(checks.items(),key=lambda kv:kv[1])
+        if worst[1]>residual_tolerance:
+            print("WARNING: the Hopf eigenvector/adjoint pair is only satisfied to {:.3e} ({}); the first "
+                  "Lyapunov coefficient will be correspondingly inaccurate".format(worst[1],worst[0]))
+            #exit()
+            #print("THIS gives:")
+            #print("qR",qR)
+            #print("qI",qI)
+            #print("pR",pR)
+            #print("pI",pI)
     
     
     
-    def d2f(direct):
-        """B(v,v), from the analytic Hessian contraction."""
-        res_hess=-numpy.array(problem.get_second_order_directional_derivative(direct))
-        if check_derivatives_by_fd:
-            # Second difference of the residual itself. Only worth running when a newly written
-            # element's analytic Hessian is under suspicion -- it costs two extra assemblies per call
-            # and is far less accurate than what it is checking.
-            f0=nodalf(u)
-            fp=nodalf(u+delt*direct)
-            fm=nodalf(u-delt*direct)
-            problem.set_current_dofs(u)
-            res_fd=(fm-2*f0+fp)/(delt**2)
-            print("d2f vs FD: difference",numpy.amax(numpy.absolute(res_hess-res_fd)),
-                  "FD",numpy.amax(numpy.absolute(res_fd)),"Hessian",numpy.amax(numpy.absolute(res_hess)))
-        return res_hess
+    
+        def d2f(direct):
+            """B(v,v), from the analytic Hessian contraction."""
+            res_hess=-numpy.array(problem.get_second_order_directional_derivative(direct))
+            if check_derivatives_by_fd:
+                # Second difference of the residual itself. Only worth running when a newly written
+                # element's analytic Hessian is under suspicion -- it costs two extra assemblies per call
+                # and is far less accurate than what it is checking.
+                f0=nodalf(u)
+                fp=nodalf(u+delt*direct)
+                fm=nodalf(u-delt*direct)
+                problem.set_current_dofs(u)
+                res_fd=(fm-2*f0+fp)/(delt**2)
+                print("d2f vs FD: difference",numpy.amax(numpy.absolute(res_hess-res_fd)),
+                      "FD",numpy.amax(numpy.absolute(res_fd)),"Hessian",numpy.amax(numpy.absolute(res_hess)))
+            return res_hess
         
-    def d3f(direct):
-        # C(v,v,v), as a central difference of the analytic Hessian contraction along the same
-        # direction. There is no third derivative in the code generator, so this is the only route.
-        #
-        # The step is RELATIVE (see _fd_directional_step): delt alone perturbs each dof by
-        # delt/sqrt(N) once direct is a unit-normalised eigenvector, which on a fine mesh is below
-        # the roundoff floor of the dofs. delt's numeric value (1e-5) is already near the
-        # eps_mach^(1/3) optimum and is unchanged; only its meaning is.
-        step=_fd_directional_step(u,direct,delt)
-        problem.set_current_dofs(u+step*direct)
-        res_hessp=-numpy.array(problem.get_second_order_directional_derivative(direct))
-        problem.set_current_dofs(u-step*direct)
-        res_hessm=-numpy.array(problem.get_second_order_directional_derivative(direct))
-        problem.set_current_dofs(u)        
-        res_hess=0.5*(res_hessp-res_hessm)/step
-        if check_derivatives_by_fd:
-            # Deliberately NOT the same step: this differences the RESIDUAL, not an analytic
-            # Hessian, so its optimum is eps_mach^(1/5) rather than eps_mach^(1/3). It is the
-            # sloppier of the two by construction - it costs two extra assemblies per call and is
-            # far less accurate than what it is checking.
-            fmm=nodalf(u-2*delt*direct)
-            fm=nodalf(u-delt*direct)
-            fp=nodalf(u+delt*direct)
-            fpp=nodalf(u+2*delt*direct)
-            problem.set_current_dofs(u)
-            res_fd=(-0.5*fmm+fm-fp+0.5*fpp)/(delt**3)
-            print("d3f vs FD: difference",numpy.amax(numpy.absolute(res_hess-res_fd)),
-                  "FD",numpy.amax(numpy.absolute(res_fd)),"Hessian-FD",numpy.amax(numpy.absolute(res_hess)))
-        return res_hess
+        def d3f(direct):
+            # C(v,v,v), as a central difference of the analytic Hessian contraction along the same
+            # direction. There is no third derivative in the code generator, so this is the only route.
+            #
+            # The step is RELATIVE (see _fd_directional_step): delt alone perturbs each dof by
+            # delt/sqrt(N) once direct is a unit-normalised eigenvector, which on a fine mesh is below
+            # the roundoff floor of the dofs. delt's numeric value (1e-5) is already near the
+            # eps_mach^(1/3) optimum and is unchanged; only its meaning is.
+            step=_fd_directional_step(u,direct,delt)
+            problem.set_current_dofs(u+step*direct)
+            res_hessp=-numpy.array(problem.get_second_order_directional_derivative(direct))
+            problem.set_current_dofs(u-step*direct)
+            res_hessm=-numpy.array(problem.get_second_order_directional_derivative(direct))
+            problem.set_current_dofs(u)        
+            res_hess=0.5*(res_hessp-res_hessm)/step
+            if check_derivatives_by_fd:
+                # Deliberately NOT the same step: this differences the RESIDUAL, not an analytic
+                # Hessian, so its optimum is eps_mach^(1/5) rather than eps_mach^(1/3). It is the
+                # sloppier of the two by construction - it costs two extra assemblies per call and is
+                # far less accurate than what it is checking.
+                fmm=nodalf(u-2*delt*direct)
+                fm=nodalf(u-delt*direct)
+                fp=nodalf(u+delt*direct)
+                fpp=nodalf(u+2*delt*direct)
+                problem.set_current_dofs(u)
+                res_fd=(-0.5*fmm+fm-fp+0.5*fpp)/(delt**3)
+                print("d3f vs FD: difference",numpy.amax(numpy.absolute(res_hess-res_fd)),
+                      "FD",numpy.amax(numpy.absolute(res_fd)),"Hessian-FD",numpy.amax(numpy.absolute(res_hess)))
+            return res_hess
     
     
-    # Step 2 
-    # TODO: Make via Hessian products instead
+        # Step 2 
+        # TODO: Make via Hessian products instead
     
     
     
-    a=d2f(qR)
-    b=d2f(qI)
-    c=0.25*(d2f(qR+qI)-d2f(qR-qI))    
+        a=d2f(qR)
+        b=d2f(qI)
+        c=0.25*(d2f(qR+qI)-d2f(qR-qI))    
     
-    if verbose:
-        print("Step 2")
-        print("A magnitude",numpy.linalg.norm(a))
-        print("B magnitude",numpy.linalg.norm(b))
-        print("C magnitude",numpy.linalg.norm(c))
-        #a/=numpy.linalg.norm(a)
-        #b/=numpy.linalg.norm(b)
-        #c/=numpy.linalg.norm(c)
-        #print("a",a)
-        #print("b",b)
-        #print("c",c)
+        if verbose:
+            print("Step 2")
+            print("A magnitude",numpy.linalg.norm(a))
+            print("B magnitude",numpy.linalg.norm(b))
+            print("C magnitude",numpy.linalg.norm(c))
+            #a/=numpy.linalg.norm(a)
+            #b/=numpy.linalg.norm(b)
+            #c/=numpy.linalg.norm(c)
+            #print("a",a)
+            #print("b",b)
+            #print("c",c)
 
-    # Step 3: the two normal-form solves.
-    #   r  = A^-1 B(q,qb)        with B(q,qb) = a+b     (its imaginary part cancels by symmetry)
-    #   sv = (2i*omega0*M - A)^-1 B(q,q)  with B(q,q) = a-b+2i*c      = h20
-    # The mass matrix belongs in the h20 OPERATOR and nowhere else -- in particular not on either
-    # right-hand side. pde2path multiplies both right-hand sides by M; that is what the two commented
-    # lines below were, and the independent NormalFormCalculator.get_normal_form_hopf in this file
-    # agrees with the form used here (its psi200/psi110 solves carry no M on the right either).
-    #r=solve_mat(A,M*(a+b))
-    #sv=solve_mat(-A+2j*M*omega0,M*(a-b+2j*c))
-    r=solve_mat(A,a+b)
-    sv=solve_mat(-A+2j*M*omega0,a-b+2j*c)
-    sR=numpy.real(sv)
-    sI=numpy.imag(sv)
-    if verbose:
-        # These used to check the pde2path form (an M@ on each right-hand side) while the lines above
-        # solved this one, so they reported a large error for a correct solve and were ignored.
-        print("Step 3: normal-form solve residuals (all should be zero)")
-        print("   {:24s} {:.3e}   |r| ={:.3e}".format("A*r - B(q,qb)",
-              numpy.amax(numpy.absolute(A@r-(a+b))),numpy.linalg.norm(r))) #type:ignore
-        print("   {:24s} {:.3e}   |sR|={:.3e}".format("Re[(2i*w*M-A)s - B(q,q)]",
-              float(numpy.amax(numpy.absolute(-A@sR-2*omega0*M@sI-(a-b)))),float(numpy.linalg.norm(sR))))
-        print("   {:24s} {:.3e}   |sI|={:.3e}".format("Im[(2i*w*M-A)s - B(q,q)]",
-              float(numpy.amax(numpy.absolute(2*omega0*M@sR-A@sI-2*c))),float(numpy.linalg.norm(sI))))
+        # Step 3: the two normal-form solves.
+        #   r  = A^-1 B(q,qb)        with B(q,qb) = a+b     (its imaginary part cancels by symmetry)
+        #   sv = (2i*omega0*M - A)^-1 B(q,q)  with B(q,q) = a-b+2i*c      = h20
+        # The mass matrix belongs in the h20 OPERATOR and nowhere else -- in particular not on either
+        # right-hand side. pde2path multiplies both right-hand sides by M; that is what the two commented
+        # lines below were, and the independent NormalFormCalculator.get_normal_form_hopf in this file
+        # agrees with the form used here (its psi200/psi110 solves carry no M on the right either).
+        #r=solve_mat(A,M*(a+b))
+        #sv=solve_mat(-A+2j*M*omega0,M*(a-b+2j*c))
+        r=solve_mat(A,a+b)
+        sv=solve_mat(-A+2j*M*omega0,a-b+2j*c)
+        sR=numpy.real(sv)
+        sI=numpy.imag(sv)
+        if verbose:
+            # These used to check the pde2path form (an M@ on each right-hand side) while the lines above
+            # solved this one, so they reported a large error for a correct solve and were ignored.
+            print("Step 3: normal-form solve residuals (all should be zero)")
+            print("   {:24s} {:.3e}   |r| ={:.3e}".format("A*r - B(q,qb)",
+                  numpy.amax(numpy.absolute(A@r-(a+b))),numpy.linalg.norm(r))) #type:ignore
+            print("   {:24s} {:.3e}   |sR|={:.3e}".format("Re[(2i*w*M-A)s - B(q,q)]",
+                  float(numpy.amax(numpy.absolute(-A@sR-2*omega0*M@sI-(a-b)))),float(numpy.linalg.norm(sR))))
+            print("   {:24s} {:.3e}   |sI|={:.3e}".format("Im[(2i*w*M-A)s - B(q,q)]",
+                  float(numpy.amax(numpy.absolute(2*omega0*M@sR-A@sI-2*c))),float(numpy.linalg.norm(sI))))
 
-    # step 4
-    # sig = Re<p,B(q,r)>. With r real, B(q,r) = B(qR,r) + i*B(qI,r), and
-    #   Re[(pR - i pI).(B(qR,r) + i B(qI,r))] = pR.B(qR,r) + pI.B(qI,r),
-    # so the second term takes pI (Kuznetsov), not pR (pde2path). Same for d3/d4 below.
-    sig1=0.25*numpy.dot(pR,d2f(qR+r)-d2f(qR-r))
-    sig2=0.25*numpy.dot(pI,d2f(qI+r)-d2f(qI-r))
-    sig=sig1+sig2
-    if verbose:
-        print("Step 4")
-        print("sig1",sig1)
-        print("sig2",sig2)
-        print("sig",sig)
+        # step 4
+        # sig = Re<p,B(q,r)>. With r real, B(q,r) = B(qR,r) + i*B(qI,r), and
+        #   Re[(pR - i pI).(B(qR,r) + i B(qI,r))] = pR.B(qR,r) + pI.B(qI,r),
+        # so the second term takes pI (Kuznetsov), not pR (pde2path). Same for d3/d4 below.
+        sig1=0.25*numpy.dot(pR,d2f(qR+r)-d2f(qR-r))
+        sig2=0.25*numpy.dot(pI,d2f(qI+r)-d2f(qI-r))
+        sig=sig1+sig2
+        if verbose:
+            print("Step 4")
+            print("sig1",sig1)
+            print("sig2",sig2)
+            print("sig",sig)
     
-    # step 5
-    # d0 = Re<p,B(qb,s)>. With qb = qR - i qI and s = sR + i sI,
-    #   B(qb,s) = [B(qR,sR)+B(qI,sI)] + i[B(qR,sI)-B(qI,sR)],
-    # so Re[(pR - i pI).that] = pR.B(qR,sR) + pR.B(qI,sI) + pI.B(qR,sI) - pI.B(qI,sR) = d1+d2+d3-d4.
-    d1=0.25*numpy.dot(pR,d2f(qR+sR)-d2f(qR-sR))
-    d2=0.25*numpy.dot(pR,d2f(qI+sI)-d2f(qI-sI))
-    d3=0.25*numpy.dot(pI,d2f(qR+sI)-d2f(qR-sI))
-    d4=0.25*numpy.dot(pI,d2f(qI+sR)-d2f(qI-sR))
-    d0=d1+d2+d3-d4
-    if verbose:
-        print("Step 5")
-        print("d1",d1)
-        print("d2",d2)
-        print("d3",d3)
-        print("d4",d4)
-        print("d0",d0)
+        # step 5
+        # d0 = Re<p,B(qb,s)>. With qb = qR - i qI and s = sR + i sI,
+        #   B(qb,s) = [B(qR,sR)+B(qI,sI)] + i[B(qR,sI)-B(qI,sR)],
+        # so Re[(pR - i pI).that] = pR.B(qR,sR) + pR.B(qI,sI) + pI.B(qR,sI) - pI.B(qI,sR) = d1+d2+d3-d4.
+        d1=0.25*numpy.dot(pR,d2f(qR+sR)-d2f(qR-sR))
+        d2=0.25*numpy.dot(pR,d2f(qI+sI)-d2f(qI-sI))
+        d3=0.25*numpy.dot(pI,d2f(qR+sI)-d2f(qR-sI))
+        d4=0.25*numpy.dot(pI,d2f(qI+sR)-d2f(qI-sR))
+        d0=d1+d2+d3-d4
+        if verbose:
+            print("Step 5")
+            print("d1",d1)
+            print("d2",d2)
+            print("d3",d3)
+            print("d4",d4)
+            print("d0",d0)
     
-    # Step 6: g0 = Re<p,C(q,q,qb)>. Expanding C(q,q,qb) = C(uuu)+C(uvv) + i[C(uuv)+C(vvv)] with
-    # u=qR, v=qI gives pR.[C(uuu)+C(uvv)] + pI.[C(uuv)+C(vvv)], which is what the polarisation below
-    # assembles out of the three same-direction contractions C(w,w,w).
-    g1=numpy.dot(pR,d3f(qR))
-    g2=numpy.dot(pI,d3f(qI))
-    g3=numpy.dot(pR+pI,d3f(qR+qI))
-    g4=numpy.dot(pR-pI,d3f(qR-qI))    
-    g0=2*(g1+g2)/3+(g3+g4)/6
+        # Step 6: g0 = Re<p,C(q,q,qb)>. Expanding C(q,q,qb) = C(uuu)+C(uvv) + i[C(uuv)+C(vvv)] with
+        # u=qR, v=qI gives pR.[C(uuu)+C(uvv)] + pI.[C(uuv)+C(vvv)], which is what the polarisation below
+        # assembles out of the three same-direction contractions C(w,w,w).
+        g1=numpy.dot(pR,d3f(qR))
+        g2=numpy.dot(pI,d3f(qI))
+        g3=numpy.dot(pR+pI,d3f(qR+qI))
+        g4=numpy.dot(pR-pI,d3f(qR-qI))    
+        g0=2*(g1+g2)/3+(g3+g4)/6
     
-    if verbose:
-        print("Step 6")
-        print("g1",g1)
-        print("g2",g2)
-        print("g3",g3)
-        print("g4",g4)
-        print("g0",g0)
+        if verbose:
+            print("Step 6")
+            print("g1",g1)
+            print("g2",g2)
+            print("g3",g3)
+            print("g4",g4)
+            print("g0",g0)
     
-    # step 7
-    ga=(g0-2*sig+d0)/abs(2*omega0)
-    c1=abs(omega0)*ga
-    if verbose:
-        print("Step 7")
-        print("ga",ga)
-        print("c1",c1)
+        # step 7
+        ga=(g0-2*sig+d0)/abs(2*omega0)
+        c1=abs(omega0)*ga
+        if verbose:
+            print("Step 7")
+            print("ga",ga)
+            print("c1",c1)
   
 
-    # d(Re lambda)/d(parameter), by continuing the eigenbranch rather than re-solving the
-    # eigenproblem at a shifted parameter: q_resolved, not q -- q is still None whenever the caller
-    # supplied neither omega nor an eigenvector and the auto-solve above produced them.
-    old=param.value
-    problem.activate_eigenbranch_tracking("complex",eigenvector=q_resolved,eigenvalue=1j*omega0)
-    problem.solve()
-    mu1=numpy.real(problem.get_last_eigenvalues()[0])
-    problem.go_to_param({param.get_name():param.value+FD_param_delta})
-    mu2=numpy.real(problem.get_last_eigenvalues()[0])
-    mup=-(mu2-mu1)/FD_param_delta
-    if abs(mup)>1e12*abs(c1):
-        raise ValueError("Likely, the orbit originates like in the van der Pol oscillator. The first Lyapunov coefficient seems to be zero. Please manually specify dparam and the orbit amplitude")
-    problem.deactivate_bifurcation_tracking()
-    problem.set_current_dofs(u)                            
+        # d(Re lambda)/d(parameter), by continuing the eigenbranch rather than re-solving the
+        # eigenproblem at a shifted parameter: q_resolved, not q -- q is still None whenever the caller
+        # supplied neither omega nor an eigenvector and the auto-solve above produced them.
+        old=param.nondim_value
+        problem.activate_eigenbranch_tracking("complex",eigenvector=q_resolved,eigenvalue=1j*omega0)
+        problem.solve()
+        mu1=numpy.real(problem.get_last_eigenvalues()[0])
+        problem.go_to_param({param.get_name():param.nondim_value+FD_param_delta})
+        mu2=numpy.real(problem.get_last_eigenvalues()[0])
+        mup=-(mu2-mu1)/FD_param_delta
+        if abs(mup)>1e12*abs(c1):
+            raise ValueError("Likely, the orbit originates like in the van der Pol oscillator. The first Lyapunov coefficient seems to be zero. Please manually specify dparam and the orbit amplitude")
+        problem.deactivate_bifurcation_tracking()
+        problem.set_current_dofs(u)                            
 
-    param.value=old
+        param.nondim_value=old
     
-    if ((c1>0 and mup>0) or (c1<0 and mup<0)):
-        dlam=-1
-    else:
-        dlam=1
-    al=numpy.sqrt(-dlam*mup/c1); 
-    if verbose:
-        print("dmu_dparam",mup,al)
-        print("Will return",dlam,al)
+        if ((c1>0 and mup>0) or (c1<0 and mup<0)):
+            dlam=-1
+        else:
+            dlam=1
+        al=numpy.sqrt(-dlam*mup/c1); 
+        if verbose:
+            print("dmu_dparam",mup,al)
+            print("Will return",dlam,al)
     
 
-    problem.set_current_dofs(u) 
-    for i in range(ntstep):
-        if not was_steady[i]:
-            problem.time_stepper_pt(i).undo_make_steady()
+        problem.set_current_dofs(u) 
 
-    return ga,dlam,al,qR,qI
+        return ga,dlam,al,qR,qI
 
 
 
@@ -657,13 +673,65 @@ class MultiAssembleRequest:
         
         
     def assemble(self):
-        n,vectors,csrdatas,return_indices=self.problem._assemble_multiassembly(self._what,self._contributions,self._parameters,self._hessian_vectors,self._hessian_vector_indices)
+        # n is the GLOBAL number of base equations; nrow_local/first_row say which block of them came
+        # back. On one process that is all of them and this is the previous behaviour verbatim. Under
+        # mpirun each rank gets its own rows, with GLOBAL column indices -- the layout oomph's
+        # distributed assembly produces and the one a distributed solver wants.
+        n,vectors,csrdatas,return_indices,nrow_local,first_row=self.problem._assemble_multiassembly(self._what,self._contributions,self._parameters,self._hessian_vectors,self._hessian_vector_indices)
+        # The blocks have to come out on the BASE DOF layout, because that is what the augmented
+        # layout -- and so the bordered system a tracker builds -- is constructed from. Under
+        # --distribute the assembly already targets it. Under a replicated mpirun it cannot (a
+        # non-distributed distribution names rank 0 as the owner of every row, see
+        # sparse_assemble_row_or_column_compressed_base_problem), so it assembles a uniform split and
+        # the pieces are replicated here. That costs one allgather per quantity and is the right trade
+        # in that regime: the mesh is replicated anyway, and the base dof layout really is "every rank
+        # owns every row", so a tracker there wants the whole global system.
+        base_n,base_nrow_local,base_first_row,base_distributed=self.problem._get_base_dof_distribution_info()
+        replicate=(not base_distributed) and nrow_local!=n
+        if replicate:
+            from .mpi import mpi_allgather_square_csr,mpi_allgather_vector
+            nmat=len(csrdatas)//2
+            nvec=len(vectors)-nmat
+            gathered_vectors=[]
+            for i in range(nvec):
+                gathered_vectors.append(mpi_allgather_vector(n,first_row,nrow_local,vectors[i],
+                                                             context="replicating a multi-assembly vector"))
+            gathered_csr=[]
+            for i in range(nmat):
+                mat=scipy.sparse.csr_matrix((vectors[nvec+i],csrdatas[2*i+1],csrdatas[2*i]),shape=(nrow_local,n))
+                full=mpi_allgather_square_csr(n,first_row,nrow_local,mat,
+                                              context="replicating a multi-assembly matrix").tocsr()
+                gathered_csr.append(full)
+            # Repack into the shape the unpacking below expects.
+            vectors=gathered_vectors+[m.data for m in gathered_csr]
+            csrdatas=[]
+            for m in gathered_csr:
+                csrdatas.extend([m.indptr,m.indices])
+            nrow_local,first_row=n,0
+        elif base_distributed and (nrow_local!=base_nrow_local or first_row!=base_first_row):
+            raise RuntimeError("the multi-assembly returned rows [%d,%d) but the base dof layout is "
+                               "[%d,%d); they must agree, because the augmented layout is built from "
+                               "the latter"%(first_row,first_row+nrow_local,base_first_row,
+                                             base_first_row+base_nrow_local))
+        self.n=n
+        self.nrow_local=nrow_local
+        self.first_row=first_row
         nmatrix=len(csrdatas)//2
         nvectors=len(vectors)-nmatrix
         matrices=[]
         #print("RETURN INDICES",return_indices)
         for i in range(nmatrix):
-            matrices.append(scipy.sparse.csr_matrix((vectors[nvectors+i],csrdatas[2*i+1],csrdatas[2*i]),shape=(n,n)))
+            mat=scipy.sparse.csr_matrix((vectors[nvectors+i],csrdatas[2*i+1],csrdatas[2*i]),shape=(nrow_local,n))
+            # oomph's distributed assembly hands back each row's entries in the order it met them,
+            # not in column order, where the serial path sorts. Measured: at np=2 on a 25-dof problem
+            # 15 of 25 rows came back unsorted, with no duplicates and no out-of-range column. The
+            # values are right either way -- scipy copes and the matrices compare equal -- but an
+            # unsorted CSR is the wrong thing to hand onward: PETSc's createAIJ(csr=...) wants column
+            # indices ascending per row, and petsc.py's structure-reuse digest hashes the index arrays,
+            # so an order that varies between assemblies of the same pattern would defeat the reuse it
+            # is there to enable. Canonical in, canonical out.
+            mat.sort_indices()
+            matrices.append(mat)
         res=[]
         for r in return_indices:
             if r>=0:
@@ -672,20 +740,122 @@ class MultiAssembleRequest:
                 res.append(matrices[-(r+1)])        
         return res
 
+class _RecordingAugmentation:
+    """Passes every registration through to the real DofAugmentations and remembers its KIND.
+
+    The group structure -- which of the registered entries is a single unknown and which is a
+    base-sized vector -- is what block() and stack() need to lay a bordered system out, and the C++
+    DofAugmentations keeps its type tags to itself. Recording them as they are declared is cheaper
+    than a binding for them and cannot drift out of step with the registration order.
+    """
+
+    def __init__(self,spec:DofAugmentationSpecifications):
+        self._spec=spec
+        self.is_scalar:list[bool]=[]
+
+    def add_vector(self,values):
+        self.is_scalar.append(False)
+        return self._spec.add_vector(values)
+
+    def add_scalar(self,value):
+        self.is_scalar.append(True)
+        return self._spec.add_scalar(value)
+
+    def add_parameter(self,parameter_name):
+        self.is_scalar.append(True)
+        return self._spec.add_parameter(parameter_name)
+
+    def split(self,*args,**kwargs):
+        return self._spec.split(*args,**kwargs)
+
+
 class AugmentedAssemblyHandler(CustomAssemblyBase):
     def __init__(self):
         super().__init__()
         self._augdof_spec=None
-        
+        self._group_is_scalar:list[bool]=[]
+        self.la=None           # the linear-algebra backend, set once the layouts are known
+        self.base_layout=None  # the BASE dof layout: what the multi-assembly returns blocks on
+        self.augmented_layout=None # what the bordered system is built on
+        self.eqn_table=None    # naive -> real augmented equation numbers; empty means the identity
+
+    def supports_mpi(self)->bool:
+        """Whether this handler's algebra is written against a row layout rather than a global one.
+
+        False by default, so a handler written before any of this -- including a user's own
+        CustomAssemblyBase subclass, which is the whole point of that class -- is still refused at
+        the door under mpirun rather than quietly given row blocks it will treat as global vectors.
+        A handler says True once every vector and matrix it touches goes through the backend.
+        """
+        return False
+
     def initialize(self):
-        #self._augdof_spec._in_specification=True
-        #self._augdof_spec._problem=self.problem
-        self._augdof_spec=self.get_problem()._create_dof_augmentation()
-        self.define_augmented_dofs(self.get_augmented_dofs())
+        recorder=_RecordingAugmentation(self.get_problem()._create_dof_augmentation())
+        self._augdof_spec=recorder._spec
+        self.define_augmented_dofs(recorder) #type:ignore[arg-type] # a recording stand-in, same API
+        # Group 0 is the base block; the rest are the entries just registered, in order.
+        self._group_is_scalar=[False]+recorder.is_scalar
         self.get_problem()._add_augmented_dofs(self._augdof_spec)
-        print("Dofs after augmentation",self.get_problem().ndof())
-        
-        
+        self._refresh_layouts()
+        self.after_layouts_ready()
+
+    def _refresh_layouts(self):
+        """(Re)read the layouts and the translation table from the problem.
+
+        Must be called after the augmentation is installed and after anything that renumbers --
+        hence also from actions_after_equation_numbering(). The table is read, never recomputed: two
+        tables that disagree is a silently wrong matrix.
+        """
+        from .distributed_la import RowLayout,get_la_backend
+        problem=self.get_problem()
+        self.la=get_la_backend(problem)
+        self.base_layout=RowLayout.base(problem)
+        self.augmented_layout=RowLayout.augmented(problem)
+        self.eqn_table=problem._get_augmented_eqn_table()
+
+    def after_layouts_ready(self):
+        """Hook for whatever a handler has to build once the layouts exist (its guess vectors, say).
+
+        Separate from __init__ because the layouts do not exist until the augmentation is installed,
+        and separate from initialize() so that a subclass does not have to remember to chain.
+        """
+        pass
+
+    def actions_after_equation_numbering(self)->None:
+        if self._augdof_spec is not None:
+            self._refresh_layouts()
+
+    @property
+    def group_is_scalar(self)->list[bool]:
+        return self._group_is_scalar
+
+    def split_vectors(self,startindex:int=1,endindex:int=-1):
+        """:py:meth:`DofAugmentationSpecifications.split`, as DistVectors on the right layouts.
+
+        A base-sized block comes back on the base layout; a scalar comes back as a plain float, which
+        is what every caller does with it.
+        """
+        from .distributed_la import DistVector,RowLayout
+        raw=self.get_augmented_dofs().split(startindex=startindex,endindex=endindex)
+        out=[]
+        for k,piece in enumerate(raw):
+            group=startindex+k
+            if group>0 and self._group_is_scalar[group]:
+                out.append(float(piece[0]))
+            else:
+                out.append(DistVector(numpy.array(piece),self.base_layout))
+        return out
+
+    def replicated(self,values)->"Any":
+        """A DistVector on a non-distributed layout, i.e. the whole vector, for a border row.
+
+        Takes a global numpy array (a guess, an eigenvector) or a DistVector to gather. The gather is
+        here, once, rather than inside block() on every assembly -- see LinearAlgebraBackend.row().
+        """
+        from .distributed_la import DistVector,RowLayout
+        arr=values.to_global() if isinstance(values,DistVector) else numpy.asarray(values)
+        return DistVector(numpy.ascontiguousarray(arr),RowLayout.serial(self.base_layout.n))
+
     def finalize(self):
         self.get_problem()._reset_augmented_dof_vector_to_nonaugmented()
         
@@ -810,24 +980,6 @@ class CustomBifurcationTracker(AugmentedAssemblyHandler):
                     best_phi=phi
             V=numpy.exp(1j*best_phi)*V
 
-            if False:
-                pR,pI=numpy.real(V),numpy.imag(V)
-                def optimize(theta):
-                    p=(pR+pI*1j)*numpy.exp(1j*theta)
-                    return abs(numpy.dot(numpy.real(p),numpy.imag(p))),abs(numpy.dot(numpy.imag(p),numpy.imag(p)))
-                besttheta,bestval,smallest_im=0,None,None
-                for testtheta in numpy.linspace(0,2*numpy.pi,100):
-                    val,imim=optimize(testtheta)
-                    if (bestval is None or val<bestval) and (smallest_im is None or imim<smallest_im):
-                        bestval=val
-                        besttheta=testtheta
-                        smallest_im=imim
-                V/=numpy.linalg.norm(numpy.real(V))
-                #theta=scipy.optimize.minimize_scalar(optimize,bounds=(0,2*numpy.pi),method="bounded",options={"xatol":1e-15,"maxiter":100}).x
-                theta=scipy.optimize.root_scalar(lambda t:optimize(t)[0],x0=besttheta).root
-                V=(pR+pI*1j)*numpy.exp(1j*theta)
-                V/=numpy.linalg.norm(numpy.real(V))
-
             V/=numpy.linalg.norm(numpy.real(V))
 
             #print("Eigenvector ReIm",numpy.dot(numpy.real(V),numpy.imag(V)))
@@ -866,13 +1018,26 @@ class FoldTracker(CustomBifurcationTracker):
         
         
         
+    def supports_mpi(self)->bool:
+        return True
+
     def define_augmented_dofs(self,dofs:DofAugmentationSpecifications):
         # dofs will be grouped in (U,V,p)
         dofs.add_vector(self.V0*self.eigenscale)
         dofs.add_parameter(self.parameter)
 
-    def get_residuals_and_jacobian(self,require_jacobian:bool,dparameter:str | None=None)->NPFloatArray | tuple[NPFloatArray, DefaultMatrixType]: # type: ignore[override] # the base's overloads narrow the return by require_jacobian; every implementation here is the general one
-        V,=self.get_augmented_dofs().split(startindex=1,endindex=2) # Get the eigenvector solution
+    def after_layouts_ready(self):
+        # V0 is needed twice and on two layouts: as this rank's rows, for the inner product in the
+        # length constraint, and replicated, for the border row (one rank keeps that row and needs
+        # every entry). Both are built once here rather than per assembly -- V0 is fixed.
+        from .distributed_la import DistVector
+        self.V0_local=DistVector.from_global(self.V0,self.base_layout)
+        self.V0_replicated=self.replicated(self.V0)
+
+    def get_residuals_and_jacobian(self,require_jacobian:bool,dparameter:str | None=None): # type: ignore[override] # the base's overloads narrow the return by require_jacobian; every implementation here is the general one
+        la,base,aug,table=self.la,self.base_layout,self.augmented_layout,self.eqn_table
+        groups=self.group_is_scalar
+        V,=self.split_vectors(1,2) # Get the eigenvector solution, on the base layout
         # Request the residuals and Jacobian of the non-augmented system
         assembly=self.start_multiassembly()
         dRdP=None
@@ -880,35 +1045,45 @@ class FoldTracker(CustomBifurcationTracker):
         HV=None
         if require_jacobian:
             assert dparameter is None, "dparameter not supported for require_jacobian=True"
-            # If we need the augmented Jacobian, we also need dR/dP and dJ_ik/dU_j V_k
-            R,J,dRdP,dJdP,HV=assembly.R().J().dRdp(self.parameter).dJdp(self.parameter).dJdU(V).assemble()
+            # If we need the augmented Jacobian, we also need dR/dP and dJ_ik/dU_j V_k. The Hessian
+            # contraction vector crosses into C++ indexed by GLOBAL equation number, so it goes over
+            # replicated (src/bifurcation.cpp, get_all_vectors_and_matrices).
+            R,J,dRdP,dJdP,HV=assembly.R().J().dRdp(self.parameter).dJdp(self.parameter).dJdU(V.to_global()).assemble()
         else:
             if dparameter:
                 # This happens during arclength continuation in another parameter
                 dRdp,dJdp=assembly.dRdp(dparameter).dJdp(dparameter).assemble()
-                return numpy.hstack([dRdp,dJdp@V,0]) # leave here with the derivative of the residuals with respect to the other parameter
+                # leave here with the derivative of the residuals with respect to the other parameter
+                return la.stack([la.vector(dRdp,base),la.matrix(dJdp,base,base.n).matvec(V),0.0],
+                                groups,base,aug,table)
 
             R,J=assembly.R().J().assemble() # Only residuals and Jacobian are requested and required
 
+        Jm=la.matrix(J,base,base.n)
         nl=self.nonlinear_length_constraint
-        Raug=numpy.hstack([R,J@V,numpy.dot(V,(V if nl else self.V0))-self.eigenscale*(self.eigenscale if nl else 1)]) # Augmented dof vector
+        # <V,V> or <V,V0>: a collective inner product when distributed, a numpy dot otherwise.
+        length=V.dot(V if nl else self.V0_local)-self.eigenscale*(self.eigenscale if nl else 1)
+        Raug=la.stack([la.vector(R,base),Jm.matvec(V),length],groups,base,aug,table) # Augmented dof vector
         if require_jacobian:
             assert dRdP is not None and dJdP is not None and HV is not None
-            col=lambda C:self.as_matrix_column(C)
-            row=lambda R:self.as_matrix_row(R)
+            # The normalisation row has to be replicated; with the nonlinear constraint it is 2V,
+            # which therefore costs one gather per assembly, unlike the fixed V0.
+            rowvec=self.replicated(V*2.0) if nl else self.V0_replicated
             # Augmented Jacobian
-            Jaug=scipy.sparse.block_array(
-                [[J,None,col(dRdP)],
-                 [HV,J,col(dJdP@V)],
-                 [None,row(2*V if nl else self.V0),None]]).tocsr()
+            Jaug=la.block(
+                [[Jm,None,la.col(la.vector(dRdP,base))],
+                 [la.matrix(HV,base,base.n),Jm,la.col(la.matrix(dJdP,base,base.n).matvec(V))],
+                 [None,la.row(rowvec),None]],groups,base,aug,table)
             return Raug,Jaug #type:ignore
         else:
             return Raug
 
     def actions_after_successful_newton_solve(self)->None:
-        V,=self.get_augmented_dofs().split(startindex=1,endindex=2)
-        V=V/numpy.linalg.norm(V)
-        self.store_eigenvector({0:numpy.array(V)})
+        V,=self.split_vectors(1,2)
+        V=V.normalised()
+        # store_eigenvector's contract is a globally replicated vector at full length: every consumer
+        # indexes an eigenvector by global equation number (dev_docs/mpi_eigenproblems.md).
+        self.store_eigenvector({0:numpy.array(V.to_global())})
           
 
 
@@ -938,14 +1113,27 @@ class PitchForkTracker(CustomBifurcationTracker):
         self.eigenscale=eigenscale    
         self.nonlinear_length_constraint=nonlinear_length_constraint
         
+    def supports_mpi(self)->bool:
+        return True
+
     def define_augmented_dofs(self, dofs):
         dofs.add_vector(self.V0*self.eigenscale)                
         dofs.add_parameter(self.parameter)
         dofs.add_scalar(0) # slack variable
-        
-    def get_residuals_and_jacobian(self,require_jacobian:bool,dparameter:str | None=None)->NPFloatArray | tuple[NPFloatArray, DefaultMatrixType]: # type: ignore[override] # the base's overloads narrow the return by require_jacobian; every implementation here is the general one
-        U,V,p,eps=self.get_augmented_dofs().split(startindex=0) # Get the eigenvector solution and the slack variable
-        eps=eps[0] # Get the scalar value of the slack variable (split dofs are all vectors)
+
+    def after_layouts_ready(self):
+        # V0 and the symmetry vector S are both needed on this rank's rows (for the inner products
+        # and for R+eps*S, all row-local) and replicated (for their border rows). Fixed, so built once.
+        from .distributed_la import DistVector
+        self.V0_local=DistVector.from_global(self.V0,self.base_layout)
+        self.V0_replicated=self.replicated(self.V0)
+        self.S_local=DistVector.from_global(self.S,self.base_layout)
+        self.S_replicated=self.replicated(self.S)
+
+    def get_residuals_and_jacobian(self,require_jacobian:bool,dparameter:str | None=None): # type: ignore[override] # the base's overloads narrow the return by require_jacobian; every implementation here is the general one
+        la,base,aug,table=self.la,self.base_layout,self.augmented_layout,self.eqn_table
+        groups=self.group_is_scalar
+        U,V,p,eps=self.split_vectors(0) # Get the eigenvector solution and the slack variable
         # Request the residuals and Jacobian of the non-augmented system
         assembly=self.start_multiassembly()
         dRdP=None
@@ -953,36 +1141,40 @@ class PitchForkTracker(CustomBifurcationTracker):
         HV=None
         if require_jacobian:
             assert dparameter is None, "dparameter not supported for require_jacobian=True"
-            R,J,dRdP,dJdP,HV=assembly.R().J().dRdp(self.parameter).dJdp(self.parameter).dJdU(V).assemble() # Assemble all quantities, will be given in the order of the requests
+            # The Hessian contraction vector crosses into C++ indexed by GLOBAL equation number.
+            R,J,dRdP,dJdP,HV=assembly.R().J().dRdp(self.parameter).dJdp(self.parameter).dJdU(V.to_global()).assemble() # Assemble all quantities, will be given in the order of the requests
         else:
             if dparameter is not None:
                 # This happens during arclength continuation in another parameter
                 dRdp,dJdp=assembly.dRdp(dparameter).dJdp(dparameter).assemble()
                 # leave here with the derivative of the residuals with respect to the other parameter
-                return numpy.hstack([dRdp,dJdp@V,0,0])
+                return la.stack([la.vector(dRdp,base),la.matrix(dJdp,base,base.n).matvec(V),0.0,0.0],
+                                groups,base,aug,table)
 
             R,J=assembly.R().J().assemble() # Only residuals and Jacobian are requested and required
 
+        Jm=la.matrix(J,base,base.n)
         nl=self.nonlinear_length_constraint
-        Raug=numpy.hstack([R+eps*self.S,J@V,numpy.dot(V,(V if nl else self.V0))-self.eigenscale*(self.eigenscale if nl else 1),numpy.dot(U,self.S)])
+        length=V.dot(V if nl else self.V0_local)-self.eigenscale*(self.eigenscale if nl else 1)
+        Raug=la.stack([la.vector(R,base)+self.S_local*eps,Jm.matvec(V),length,U.dot(self.S_local)],
+                      groups,base,aug,table)
         if require_jacobian:
             assert dRdP is not None and dJdP is not None and HV is not None
-            col=lambda C:self.as_matrix_column(C)
-            row=lambda R:self.as_matrix_row(R)
+            rowvec=self.replicated(V*2.0) if nl else self.V0_replicated
             # Augmented Jacobian
-            Jaug=scipy.sparse.block_array(
-                [[J,None,col(dRdP),col(self.S)],
-                 [HV,J,col(dJdP@V),None],
-                 [None,row(2*V if nl else self.V0),None,None],
-                 [row(self.S),None,None,None]]).tocsr()            
+            Jaug=la.block(
+                [[Jm,None,la.col(la.vector(dRdP,base)),la.col(self.S_local)],
+                 [la.matrix(HV,base,base.n),Jm,la.col(la.matrix(dJdP,base,base.n).matvec(V)),None],
+                 [None,la.row(rowvec),None,None],
+                 [la.row(self.S_replicated),None,None,None]],groups,base,aug,table)
             return Raug,Jaug #type:ignore
         else:
             return Raug
 
     def actions_after_successful_newton_solve(self)->None:
-        V,=self.get_augmented_dofs().split(startindex=1,endindex=2)
-        V=V/numpy.linalg.norm(V)
-        self.store_eigenvector({0:V})        
+        V,=self.split_vectors(1,2)
+        V=V.normalised()
+        self.store_eigenvector({0:numpy.array(V.to_global())})        
         
 
 class HopfTracker(CustomBifurcationTracker):
@@ -1013,15 +1205,35 @@ class HopfTracker(CustomBifurcationTracker):
         self.nonlinear_length_constraint=nonlinear_length_constraint
         self.left_eigenvector=left_eigenvector
     
+    def supports_mpi(self)->bool:
+        """Both branches, now that the backend can transpose onto a given layout.
+
+        The left-eigenvector branch needs J^T and M^T as BLOCKS of the bordered system, not as
+        products, so the multi-assembly's transposed requests (dJdU(..., transposed=True), used
+        below for the Hessian terms) do not cover it. LinearAlgebraBackend.transpose_onto does, and
+        its docstring is honest that it replicates: O(nnz) per rank, where the rest of this module is
+        O(nnz/nproc). That is acceptable here and nowhere else, because this branch has one consumer
+        -- the Hopf adjoint -- which prefers the eigensolver route under MPI anyway.
+        """
+        return True
+
     def define_augmented_dofs(self, dofs):
         dofs.add_vector(numpy.real(self.eigenvector)*self.eigenscale)
         dofs.add_vector(numpy.imag(self.eigenvector)*self.eigenscale)
         dofs.add_parameter(self.parameter)
         dofs.add_scalar(self.omega)
+
+    def after_layouts_ready(self):
+        # C is the fixed normalisation vector (the real part of the guess), needed on this rank's rows
+        # for the inner products and replicated for its border rows.
+        from .distributed_la import DistVector
+        self.C_local=DistVector.from_global(self.C,self.base_layout)
+        self.C_replicated=self.replicated(self.C)
         
     def get_residuals_and_jacobian(self,require_jacobian:bool,dparameter:str | None=None)->NPFloatArray | tuple[NPFloatArray, DefaultMatrixType]: # type: ignore[override] # the base's overloads narrow the return by require_jacobian; every implementation here is the general one
-        Vr,Vi,p,omega=self.get_augmented_dofs().split(startindex=1) # Get all the augmented dofs
-        omega=omega[0] # Get the scalar value of the frequency variable (split dofs are all vectors)        
+        la,base,aug,table=self.la,self.base_layout,self.augmented_layout,self.eqn_table
+        groups=self.group_is_scalar
+        Vr,Vi,p,omega=self.split_vectors(1) # Get all the augmented dofs
         assembly=self.start_multiassembly()
         dRdP=None
         dJdP=None
@@ -1034,51 +1246,73 @@ class HopfTracker(CustomBifurcationTracker):
             assert dparameter is None, "dparameter not supported for require_jacobian=True"
             # If we need the augmented Jacobian, we also need dR/dP and dJ_ik/dU_j V_k
             print("Currently at Hopf tracking with omega=",omega)
-            R,J,M,dRdP,dJdP,dMdP,HVr,HVi,dMdUVr,dMdUVi=assembly.R().J().M().dRdp(self.parameter).dJdp(self.parameter).dMdp(self.parameter).dJdU(Vr,transposed=self.left_eigenvector).dJdU(Vi,transposed=self.left_eigenvector).dMdU(Vr,transposed=self.left_eigenvector).dMdU(Vi,transposed=self.left_eigenvector).assemble() # Assemble all quantities, will be given in the order of the requests
+            # The contraction vectors cross into C++ indexed by GLOBAL equation number.
+            Vrg,Vig=Vr.to_global(),Vi.to_global()
+            R,J,M,dRdP,dJdP,dMdP,HVr,HVi,dMdUVr,dMdUVi=assembly.R().J().M().dRdp(self.parameter).dJdp(self.parameter).dMdp(self.parameter).dJdU(Vrg,transposed=self.left_eigenvector).dJdU(Vig,transposed=self.left_eigenvector).dMdU(Vrg,transposed=self.left_eigenvector).dMdU(Vig,transposed=self.left_eigenvector).assemble() # Assemble all quantities, will be given in the order of the requests
         else:
             if dparameter is not None:
                 # This happens during arclength continuation in another parameter
-                dRdp,dJdp,dMdp=assembly.dRdp(dparameter).dJdp(dparameter).dMdp(dparameter).assemble() 
+                dRdp,dJdp,dMdp=assembly.dRdp(dparameter).dJdp(dparameter).dMdp(dparameter).assemble()
                 # leave here with the derivative of the residuals with respect to the other parameter
                 if self.left_eigenvector:
-                    return numpy.hstack([dRdp,-dJdp.transpose()@Vr+omega*dMdp.transpose()@Vi,-dJdp.transpose()@Vi-omega*dMdp.transpose()@Vr,0,0])
-                else:
-                    return numpy.hstack([dRdp,-dJdp@Vr+omega*dMdp@Vi,-dJdp@Vi-omega*dMdp@Vr,0,0])
+                    dJdp=la.transpose_onto(dJdp,base); dMdp=la.transpose_onto(dMdp,base)
+                dJm=la.matrix(dJdp,base,base.n); dMm=la.matrix(dMdp,base,base.n)
+                return la.stack([la.vector(dRdp,base),
+                                 dJm.matvec(Vr)*(-1.0)+dMm.matvec(Vi)*omega,
+                                 dJm.matvec(Vi)*(-1.0)+dMm.matvec(Vr)*(-omega),0.0,0.0],
+                                groups,base,aug,table)
             
             R,J,M=assembly.R().J().M().assemble() # Only residuals and Jacobian are requested and required
         
         nl=self.nonlinear_length_constraint
+        # The left-eigenvector branch assembles the TRANSPOSED pencil. transpose_onto lands it on the
+        # base layout rather than on whichever partition a transpose would naturally produce, which
+        # is what lets these go into block() beside the untransposed blocks.
         if self.left_eigenvector:
-            Raug=numpy.hstack([R,-J.transpose()@Vr+omega*M.transpose()@Vi,-J.transpose()@Vi-omega*M.transpose()@Vr,numpy.dot(Vr,Vr if nl else self.C)-self.eigenscale*(self.eigenscale if nl else 1),numpy.dot(Vi,Vr if nl else self.C)]) 
+            Jm=la.matrix(la.transpose_onto(J,base),base,base.n)
+            Mm=la.matrix(la.transpose_onto(M,base),base,base.n)
         else:
-            Raug=numpy.hstack([R,-J@Vr+omega*M@Vi,-J@Vi-omega*M@Vr,numpy.dot(Vr,Vr if nl else self.C)-self.eigenscale*(self.eigenscale if nl else 1),numpy.dot(Vi,Vr if nl else self.C)]) 
+            Jm=la.matrix(J,base,base.n)
+            Mm=la.matrix(M,base,base.n)
+        lengthR=Vr.dot(Vr if nl else self.C_local)-self.eigenscale*(self.eigenscale if nl else 1)
+        lengthI=Vi.dot(Vr if nl else self.C_local)
+        Raug=la.stack([la.vector(R,base),
+                       Jm.matvec(Vr)*(-1.0)+Mm.matvec(Vi)*omega,
+                       Jm.matvec(Vi)*(-1.0)+Mm.matvec(Vr)*(-omega),
+                       lengthR,lengthI],groups,base,aug,table)
         if require_jacobian:
             assert dRdP is not None and dJdP is not None and dMdP is not None and HVr is not None and HVi is not None and dMdUVr is not None and dMdUVi is not None
-            col=lambda C:self.as_matrix_column(C)
-            row=lambda R:self.as_matrix_row(R)
             if self.left_eigenvector:
-                #raise NotImplementedError("Left eigenvector not implemented for augmented Jacobian")
-                Jaug=scipy.sparse.block_array(
-                    [[J,None,None,col(dRdP),None],
-                    [-HVr+omega*dMdUVi,-J.transpose(),omega*M.transpose(),col(-dJdP.transpose()@Vr+omega*dMdP.transpose()@Vi),col(M.transpose()@Vi)],
-                    [-HVi-omega*dMdUVr,-omega*M.transpose(),-J.transpose(),col(-dJdP.transpose()@Vi-omega*dMdP.transpose()@Vr),col(-M.transpose()@Vr)],
-                    [None,row(2*Vr if nl else self.C),None,None,None],
-                    [None,row(Vi) if nl else None,row(Vr if nl else self.C),None,None]]).tocsr()
+                dJm=la.matrix(la.transpose_onto(dJdP,base),base,base.n)
+                dMm=la.matrix(la.transpose_onto(dMdP,base),base,base.n)
             else:
-                # Augmented Jacobian
-                Jaug=scipy.sparse.block_array(
-                    [[J,None,None,col(dRdP),None],
-                    [-HVr+omega*dMdUVi,-J,omega*M,col(-dJdP@Vr+omega*dMdP@Vi),col(M@Vi)],
-                    [-HVi-omega*dMdUVr,-omega*M,-J,col(-dJdP@Vi-omega*dMdP@Vr),col(-M@Vr)],
-                    [None,row(2*Vr if nl else self.C),None,None,None],
-                    [None,row(Vi) if nl else None,row(Vr if nl else self.C),None,None]]).tocsr()            
+                dJm=la.matrix(dJdP,base,base.n)
+                dMm=la.matrix(dMdP,base,base.n)
+            HVrm=la.matrix(HVr,base,base.n); HVim=la.matrix(HVi,base,base.n)
+            dMUrm=la.matrix(dMdUVr,base,base.n); dMUim=la.matrix(dMdUVi,base,base.n)
+            # Both normalisation rows need the whole vector; with the nonlinear constraint they move
+            # with V and so cost a gather per assembly, unlike the fixed C.
+            rowVr=self.replicated(Vr*2.0) if nl else self.C_replicated
+            rowVi=self.replicated(Vi) if nl else None
+            rowVr2=self.replicated(Vr) if nl else self.C_replicated
+            # Augmented Jacobian
+            Jaug=la.block(
+                [[Jm,None,None,la.col(la.vector(dRdP,base)),None],
+                 [HVrm*(-1.0)+dMUim*omega,Jm*(-1.0),Mm*omega,
+                  la.col(dJm.matvec(Vr)*(-1.0)+dMm.matvec(Vi)*omega),la.col(Mm.matvec(Vi))],
+                 [HVim*(-1.0)+dMUrm*(-omega),Mm*(-omega),Jm*(-1.0),
+                  la.col(dJm.matvec(Vi)*(-1.0)+dMm.matvec(Vr)*(-omega)),la.col(Mm.matvec(Vr)*(-1.0))],
+                 [None,la.row(rowVr),None,None,None],
+                 [None,la.row(rowVi) if rowVi is not None else None,la.row(rowVr2),None,None]],
+                groups,base,aug,table)
             return Raug,Jaug #type:ignore
         else:
             return Raug
         
     def actions_after_successful_newton_solve(self)->None:
-        Vr,Vi,p,omega=self.get_augmented_dofs().split(startindex=1)
-        self.store_eigenvector({(1j*omega[0]):(numpy.array(Vr)+numpy.array(Vi)*1j)})        
+        Vr,Vi,p,omega=self.split_vectors(1)
+        # store_eigenvector's contract is a globally replicated vector at full length.
+        self.store_eigenvector({(1j*omega):(Vr.to_global()+Vi.to_global()*1j)})
         
 
 class _NormalModeBifurcationTrackerBase(CustomBifurcationTracker):
@@ -1149,13 +1383,28 @@ class _NormalModeBifurcationTrackerBase(CustomBifurcationTracker):
             
         self.base_zero_dofs,self.eigen_zero_dofs=self.get_forced_to_zero_dofs()
 
+    # The forced-zero dof sets are GLOBAL equation numbers, reported identically on every rank: the
+    # axis conditions of a normal mode are a property of the equations, not of a partition. So both
+    # helpers below have to act on this rank's rows of that set and leave the rest to whoever owns
+    # them -- which is what first_row/local_rows_of does. Serially first_row is 0 and the whole set
+    # is local, so this is the previous behaviour unchanged.
+    #
+    # Note the consumers (the normal-mode trackers) are still refused under mpirun by
+    # supports_mpi(); this is correct here so that migrating them does not also have to find it.
+    def _patch_first_row(self)->int:
+        return self.base_layout.first_row if self.base_layout is not None else 0
+
     def patch_residuals(self,eigen:bool,R:list[NPFloatArray] | NPFloatArray):
         if not isinstance(R,list):
             R=[R]
+        zero_rows=numpy.array(sorted(self.eigen_zero_dofs if eigen else self.base_zero_dofs),dtype=numpy.int64)
+        first_row=self._patch_first_row()
         res=[]
         for r in R:
-            r=numpy.array(r)            
-            r[numpy.array(list(self.eigen_zero_dofs if eigen else self.base_zero_dofs),dtype="int64")]=0.0
+            r=numpy.array(r)
+            local=zero_rows-first_row
+            local=local[(local>=0)&(local<len(r))]
+            r[local]=0.0
             res.append(r)
         return res
     
@@ -1164,17 +1413,17 @@ class _NormalModeBifurcationTrackerBase(CustomBifurcationTracker):
             J=[J]
         if not isinstance(M,list):
             M=[M]
-        N=J[0].shape[0]
-        Adiag=numpy.ones(N)
-        Adiag[numpy.array(sorted(list(self.eigen_zero_dofs if eigen else self.base_zero_dofs)),dtype=numpy.int64)] = 0.0
-        Bdiag=1-Adiag
-        A=scipy.sparse.spdiags(Adiag, [0], N, N).tocsr()
-        B=scipy.sparse.spdiags(Bdiag, [0], N, N).tocsr()
+        # Row operations rather than diag(mask) @ Jmat: the pinned rows of Jmat become delta_ij and
+        # those of Mmat become zero, which is what the product expressed, but scaling a row is local
+        # to whoever owns it while a sparse-sparse product is not. Bitwise identical to the previous
+        # form, pattern included -- see zero_csr_rows() on why the pruning is part of that.
+        zero_rows=numpy.array(sorted(self.eigen_zero_dofs if eigen else self.base_zero_dofs),dtype=numpy.int64)
+        first_row=self._patch_first_row()
         res=[]
         for Jmat in J:
-            res.append(A@Jmat+B)
+            res.append(csr_rows_to_identity(Jmat,zero_rows,first_row=first_row))
         for Mmat in M:
-            res.append(A@Mmat)
+            res.append(zero_csr_rows(Mmat,zero_rows,first_row=first_row))
         return tuple(res)
 
     def get_forced_to_zero_dofs(self):
@@ -1202,13 +1451,14 @@ class _NormalModeBifurcationTrackerBase(CustomBifurcationTracker):
 
     def actions_after_successful_newton_solve(self):
         if self.has_imag:
-            Vr,Vi,lam,omega=self.get_augmented_dofs().split(startindex=1)            
-            lam=lam[0] if self.parameter is None else 0
-            self.store_eigenvector({(lam+1j*omega[0]):(numpy.array(Vr)+numpy.array(Vi)*1j)})
+            Vr,Vi,lam,omega=self.split_vectors(1)
+            lam=lam if self.parameter is None else 0
+            # store_eigenvector's contract is a globally replicated vector at full length.
+            self.store_eigenvector({(lam+1j*omega):(Vr.to_global()+Vi.to_global()*1j)})
         else:
-            Vr,lam=self.get_augmented_dofs().split(startindex=1)
-            lam=lam[0] if self.parameter is None else 0
-            self.store_eigenvector({lam:numpy.array(Vr)})            
+            Vr,lam=self.split_vectors(1)
+            lam=lam if self.parameter is None else 0
+            self.store_eigenvector({lam:numpy.array(Vr.to_global())})
             
             
 class NormalModeBifurcationTracker(_NormalModeBifurcationTrackerBase):
@@ -1220,21 +1470,50 @@ class NormalModeBifurcationTracker(_NormalModeBifurcationTrackerBase):
         
 
                 
-    def get_residuals_and_jacobian(self,require_jacobian:bool,dparameter:str | None=None)->NPFloatArray | tuple[NPFloatArray, DefaultMatrixType]: # type: ignore[override] # see the other implementations
+    def supports_mpi(self)->bool:
+        # Both branches: the stationary one (has_imag False) on a Turing mode, and the oscillatory
+        # one on an advected mode. See the "normal_mode" and "normal_mode_osc" cases of
+        # tests/test_mpi_python_trackers.py.
+        #
+        # What distinguishes the two is which powers of k the residual carries. A purely diffusive
+        # scalar problem only ever has even ones -- the field's exp(+ikz) meets the test function's
+        # exp(-ikz) through grad().grad(), giving k^2 -- so its normal-mode Jacobian is real and
+        # there is no imaginary contribution to assemble at all. ONE derivative along the mode
+        # direction, i.e. advection, contributes i*k, and the imaginary contribution then exists. So
+        # the oscillatory branch is reachable with a scalar field after all, which is what the
+        # advected Brusselator in the worker uses.
+        return True
+
+    def after_layouts_ready(self):
+        from .distributed_la import DistVector
+        self.V0_local=DistVector.from_global(self.V0,self.base_layout)
+        self.V0_replicated=self.replicated(self.V0)
+
+    def get_residuals_and_jacobian(self,require_jacobian:bool,dparameter:str | None=None): # type: ignore[override] # see the other implementations
         nl=self.nonlinear_length_constraint
+        la,base,aug,table=self.la,self.base_layout,self.augmented_layout,self.eqn_table
+        groups=self.group_is_scalar
+        # The patched matrices are this rank's rows with GLOBAL column indices, so "matrix @ global
+        # vector" already yields a local block and every expression below survives unchanged. What
+        # does change is the inner products (collective) and the block/stack boundary. The gather of
+        # Vr/Vi costs O(n) per rank per assembly, which the Hessian contraction vectors pay anyway.
+        M_ = lambda m: la.matrix(m,base,base.n)
+        V_ = lambda v: la.vector(v,base)
         if not self.has_imag:
-            Vr,p=self.get_augmented_dofs().split(startindex=1)
+            Vr,p=self.split_vectors(1)
+            Vr_g=Vr.to_global()
             if not require_jacobian:
                 if dparameter is not None:
                     dRdp,dJRdp=self.start_multiassembly().dRdp(dparameter).dJdp(dparameter,self.real_contribution).assemble()
                     dJRdp,=self.patch_matrices(eigen=True,J=dJRdp)
                     dRdp,=self.patch_residuals(eigen=False,R=[dRdp])
-                    return numpy.hstack([dRdp,dJRdp@Vr,0.0])                                
+                    return la.stack([V_(dRdp),V_(dJRdp@Vr_g),0.0],groups,base,aug,table)
                 else:
                     R,JR=self.start_multiassembly().R().J(self.real_contribution).assemble()
                     JR,=self.patch_matrices(eigen=True,J=JR)
                     R,=self.patch_residuals(eigen=False,R=[R])
-                    return numpy.hstack([R,JR@Vr,numpy.dot(Vr,Vr if self.nonlinear_length_constraint else self.V0)-self.eigenscale*(self.eigenscale if self.nonlinear_length_constraint else 1)])                                
+                    length=Vr.dot(Vr if nl else self.V0_local)-self.eigenscale*(self.eigenscale if nl else 1)
+                    return la.stack([V_(R),V_(JR@Vr_g),length],groups,base,aug,table)
             else:
                 assert dparameter is None, "dparameter not supported for require_jacobian=True"
                 # Four things were wrong here, and none of them could show up until a problem reached
@@ -1251,76 +1530,77 @@ class NormalModeBifurcationTracker(_NormalModeBifurcationTrackerBase):
                 #  - dJ_real/dp was patched like a Jacobian, which puts a 1 on the diagonal of every
                 #    forced-zero eigen row. That row is the equation V_j=0, whose parameter
                 #    derivative is zero, so the derivative goes through the M slot instead.
-                R,J,dRdp,JR,HJVr,dJRdP=self.start_multiassembly().R().J().dRdp(self.parameter).J(self.real_contribution).dJdU(Vr,self.real_contribution).dJdp(self.parameter,self.real_contribution).assemble()
+                R,J,dRdp,JR,HJVr,dJRdP=self.start_multiassembly().R().J().dRdp(self.parameter).J(self.real_contribution).dJdU(Vr_g,self.real_contribution).dJdp(self.parameter,self.real_contribution).assemble()
                 J,=self.patch_matrices(eigen=False,J=J)
                 R,dRdp=self.patch_residuals(eigen=False,R=[R,dRdp])
                 JR,dJRdP=self.patch_matrices(eigen=True,J=[JR],M=[dJRdP])
-                col=lambda C:self.as_matrix_column(C)
-                row=lambda R:self.as_matrix_row(R)
-                Raug=numpy.hstack([R,JR@Vr,numpy.dot(Vr,Vr if self.nonlinear_length_constraint else self.V0)-self.eigenscale*(self.eigenscale if self.nonlinear_length_constraint else 1)])                                 #type:ignore
-                Jaug=scipy.sparse.block_array(
-                    [[J,None,col(dRdp)],
-                     [HJVr,JR,col(dJRdP@Vr)],
-                     [None,row(2*Vr if nl else self.V0),None]]).tocsr()
+                length=Vr.dot(Vr if nl else self.V0_local)-self.eigenscale*(self.eigenscale if nl else 1)
+                Raug=la.stack([V_(R),V_(JR@Vr_g),length],groups,base,aug,table)
+                rowvec=self.replicated(Vr*2.0) if nl else self.V0_replicated
+                Jaug=la.block(
+                    [[M_(J),None,la.col(V_(dRdp))],
+                     [M_(HJVr),M_(JR),la.col(V_(dJRdP@Vr_g))],
+                     [None,la.row(rowvec),None]],groups,base,aug,table)
                 return Raug,Jaug #type:ignore
         else:
-            Vr,Vi,p,omega=self.get_augmented_dofs().split(startindex=1)
-            omega=omega[0]
+            Vr,Vi,p,omega=self.split_vectors(1)
+            Vr_g,Vi_g=Vr.to_global(),Vi.to_global()
             if not require_jacobian:
                 if dparameter is not None:
                     assm=self.start_multiassembly().dRdp(dparameter).dJdp(dparameter,self.real_contribution).dJdp(dparameter,self.imag_contribution)
                     assm.dMdp(dparameter,self.real_contribution).dMdp(dparameter,self.imag_contribution)
                     dRdp,dJRdp,dJIdp,dMRdp,dMIdp=assm.assemble()
                     dJRdp,dJIdp,dMRdp,dMIdp=self.patch_matrices(eigen=True,J=[dJRdp,dJIdp],M=[dMRdp,dMIdp])                    
-                    d_eq_V_re_dp=-dJIdp*Vi + dJRdp*Vr +  omega*(-dMIdp*Vr - dMRdp*Vi)
-                    d_eq_V_im_dp=dJIdp*Vr + dJRdp*Vi + omega*(-dMIdp*Vi + dMRdp*Vr)                    
-                    return numpy.hstack([dRdp,d_eq_V_re_dp,d_eq_V_im_dp,0,0])                                
+                    d_eq_V_re_dp=-dJIdp*Vi_g + dJRdp*Vr_g +  omega*(-dMIdp*Vr_g - dMRdp*Vi_g)
+                    d_eq_V_im_dp=dJIdp*Vr_g + dJRdp*Vi_g + omega*(-dMIdp*Vi_g + dMRdp*Vr_g)                    
+                    return la.stack([V_(dRdp),V_(d_eq_V_re_dp),V_(d_eq_V_im_dp),0.0,0.0],groups,base,aug,table)
                 else:
                     R,JR,JI,MR,MI=self.start_multiassembly().R().J(self.real_contribution).J(self.imag_contribution).M(self.real_contribution).M(self.imag_contribution).assemble()
                     R,=self.patch_residuals(eigen=False,R=[R])
                     JR,JI,MR,MI=self.patch_matrices(eigen=True,J=[JR,JI],M=[MR,MI])                    
-                    eq_V_re=-JI*Vi + JR*Vr +  omega*(-MI*Vr - MR*Vi)
-                    eq_V_im=JI*Vr + JR*Vi  + omega*(-MI*Vi + MR*Vr)
-                    norm_constr=numpy.dot(Vr,Vr if self.nonlinear_length_constraint else self.V0)-self.eigenscale*(self.eigenscale if self.nonlinear_length_constraint else 1)
-                    rot_constr=numpy.dot(Vi,Vr if self.nonlinear_length_constraint else self.V0)
+                    eq_V_re=-JI*Vi_g + JR*Vr_g +  omega*(-MI*Vr_g - MR*Vi_g)
+                    eq_V_im=JI*Vr_g + JR*Vi_g  + omega*(-MI*Vi_g + MR*Vr_g)
+                    norm_constr=Vr.dot(Vr if nl else self.V0_local)-self.eigenscale*(self.eigenscale if nl else 1)
+                    rot_constr=Vi.dot(Vr if nl else self.V0_local)
                     eq_V_re,eq_V_im=self.patch_residuals(eigen=True,R=[eq_V_re,eq_V_im])
                     #print("MAX RES IN R",numpy.max(numpy.abs(R)))
                     #print("MAX RES IN eq_V_re",numpy.max(numpy.abs(eq_V_re)))
                     #print("MAX RES IN eq_V_im",numpy.max(numpy.abs(eq_V_im)))
                     #print("MAX RES IN norm_constr",numpy.max(numpy.abs(norm_constr)))
                     #print("MAX RES IN rot_constr",numpy.max(numpy.abs(rot_constr)))
-                    return numpy.hstack([R,eq_V_re,eq_V_im,norm_constr,rot_constr])                                
+                    return la.stack([V_(R),V_(eq_V_re),V_(eq_V_im),norm_constr,rot_constr],groups,base,aug,table)
             else:                
                 assm=self.start_multiassembly().R().dRdp(self.parameter).J().J(self.real_contribution).J(self.imag_contribution).M(self.real_contribution).M(self.imag_contribution)
-                assm.dJdU(Vr,self.real_contribution).dJdU(Vi,self.real_contribution).dJdU(Vr,self.imag_contribution).dJdU(Vi,self.imag_contribution)
-                assm.dMdU(Vr,self.real_contribution).dMdU(Vi,self.real_contribution).dMdU(Vr,self.imag_contribution).dMdU(Vi,self.imag_contribution)
+                assm.dJdU(Vr_g,self.real_contribution).dJdU(Vi_g,self.real_contribution).dJdU(Vr_g,self.imag_contribution).dJdU(Vi_g,self.imag_contribution)
+                assm.dMdU(Vr_g,self.real_contribution).dMdU(Vi_g,self.real_contribution).dMdU(Vr_g,self.imag_contribution).dMdU(Vi_g,self.imag_contribution)
                 assm.dJdp(self.parameter,self.real_contribution).dJdp(self.parameter,self.imag_contribution).dMdp(self.parameter,self.real_contribution).dMdp(self.parameter,self.imag_contribution)
                 R,dRdp,J,JR,JI,MR,MI, HJRVR,HJRVI,HJIVR,HJIVI, HMRVR,HMRVI,HMIVR,HMIVI,dJRdp,dJIdp,dMRdp,dMIdp=assm.assemble()
                 J,=self.patch_matrices(eigen=False,J=J)
                 JR,JI,dJRdp,dJIdp,MR,MI,dMRdp,dMIdp=self.patch_matrices(eigen=True,J=[JR,JI,dJRdp,dJIdp],M=[MR,MI,dMRdp,dMIdp])                                    
                 #HJRVR,HJRVI,HJIVR,HJIVI, HMRVR,HMRVI,HMIVR,HMIVI=self.patch_matrices(eigen=True,J=[HJRVR,HJRVI,HJIVR,HJIVI],M=[HMRVR,HMRVI,HMIVR,HMIVI])
-                eq_V_re=JR@Vr -JI@Vi  - omega*(MI@Vr + MR@Vi)
+                eq_V_re=JR@Vr_g -JI@Vi_g  - omega*(MI@Vr_g + MR@Vi_g)
                 d_eq_V_re_dU=HJRVR - HJIVI - omega*(HMIVR + HMRVI)
                 d_eq_V_re_dVr=JR  - omega*MI
                 d_eq_V_re_dVi=-JI  - omega*MR
-                d_eq_V_re_dp=dJRdp@Vr -dJIdp@Vi  - omega*(dMIdp@Vr + dMRdp@Vi)
-                eq_V_im=JI@Vr + JR@Vi  + omega*(MR@Vr-MI@Vi)
+                d_eq_V_re_dp=dJRdp@Vr_g -dJIdp@Vi_g  - omega*(dMIdp@Vr_g + dMRdp@Vi_g)
+                eq_V_im=JI@Vr_g + JR@Vi_g  + omega*(MR@Vr_g-MI@Vi_g)
                 d_eq_V_im_dU=HJIVR + HJRVI  + omega*(HMRVR-HMIVI)
                 d_eq_V_im_dVr=JI  + omega*MR
                 d_eq_V_im_dVi=JR  - omega*MI
-                d_eq_V_im_dp=dJIdp@Vr + dJRdp@Vi  + omega*(dMRdp@Vr-dMIdp@Vi)
-                norm_constr=numpy.dot(Vr,Vr if self.nonlinear_length_constraint else self.V0)-self.eigenscale*(self.eigenscale if self.nonlinear_length_constraint else 1)
-                rot_constr=numpy.dot(Vi,Vr if self.nonlinear_length_constraint else self.V0)
-                Raug=numpy.hstack([R,eq_V_re,eq_V_im,norm_constr,rot_constr])                                
-                col=lambda C:self.as_matrix_column(C)
-                row=lambda R:self.as_matrix_row(R)                
-                Jaug=scipy.sparse.block_array([
-                    [J,None,None,col(dRdp),None],
-                    [d_eq_V_re_dU,d_eq_V_re_dVr,d_eq_V_re_dVi,col(d_eq_V_re_dp),col(-(MI*Vr + MR*Vi))],
-                    [d_eq_V_im_dU,d_eq_V_im_dVr,d_eq_V_im_dVi,col(d_eq_V_im_dp),col(MR*Vr-MI*Vi)],
-                    [None,row(2*Vr if nl else self.V0),None,None,None],
-                    [None,row(Vi) if nl else None,row(Vr if nl else self.V0),None,None]
-                ]).tocsr()
+                d_eq_V_im_dp=dJIdp@Vr_g + dJRdp@Vi_g  + omega*(dMRdp@Vr_g-dMIdp@Vi_g)
+                norm_constr=Vr.dot(Vr if nl else self.V0_local)-self.eigenscale*(self.eigenscale if nl else 1)
+                rot_constr=Vi.dot(Vr if nl else self.V0_local)
+                Raug=la.stack([V_(R),V_(eq_V_re),V_(eq_V_im),norm_constr,rot_constr],groups,base,aug,table)
+                rowVr=self.replicated(Vr*2.0) if nl else self.V0_replicated
+                rowVi=self.replicated(Vi) if nl else None
+                rowVr2=self.replicated(Vr) if nl else self.V0_replicated
+                Jaug=la.block([
+                    [M_(J),None,None,la.col(V_(dRdp)),None],
+                    [M_(d_eq_V_re_dU),M_(d_eq_V_re_dVr),M_(d_eq_V_re_dVi),la.col(V_(d_eq_V_re_dp)),la.col(V_(-(MI*Vr_g + MR*Vi_g)))],
+                    [M_(d_eq_V_im_dU),M_(d_eq_V_im_dVr),M_(d_eq_V_im_dVi),la.col(V_(d_eq_V_im_dp)),la.col(V_(MR*Vr_g-MI*Vi_g))],
+                    [None,la.row(rowVr),None,None,None],
+                    [None,la.row(rowVi) if rowVi is not None else None,la.row(rowVr2),None,None]
+                ],groups,base,aug,table)
                 return Raug,Jaug         #type:ignore
 
 
@@ -1410,16 +1690,16 @@ class CriticalWavenumberTracker(_NormalModeBifurcationTrackerBase):
             assert problem._azimuthal_stability is not None and problem._azimuthal_mode_param_m is not None
             self.mode_parameter=problem._azimuthal_stability.azimuthal_param_m_name
             self._mode_param=problem._azimuthal_mode_param_m
-            if abs(float(self._mode_param.value))<=1+1e-10:
+            if abs(float(self._mode_param.nondim_value))<=1+1e-10:
                 # The axis conditions differ between m==0, |m|==1 and |m|>1, and the mask is frozen at
                 # the |m|>1 one when the tracker is created (see get_forced_to_zero_dofs), so the low
                 # modes cannot be represented at all.
-                raise RuntimeError("Cannot track a critical azimuthal mode at |m|<=1: this tracker treats m as real and assumes the |m|>1 axis regime throughout, which the low modes do not fall into. Got m="+str(float(self._mode_param.value))+".")
+                raise RuntimeError("Cannot track a critical azimuthal mode at |m|<=1: this tracker treats m as real and assumes the |m|>1 axis regime throughout, which the low modes do not fall into. Got m="+str(float(self._mode_param.nondim_value))+".")
         else:
             assert problem._cartesian_normal_mode_stability is not None and problem._normal_mode_param_k is not None
             self.mode_parameter=problem._cartesian_normal_mode_stability.normal_mode_param_k_name
             self._mode_param=problem._normal_mode_param_k
-            if abs(float(self._mode_param.value))<1e-10:
+            if abs(float(self._mode_param.nondim_value))<1e-10:
                 # The forced-zero dof masks are taken once, from _get_forced_zero_dofs_for_eigenproblem,
                 # which returns a DIFFERENT set for k==0 than for k!=0. Starting there (or passing through
                 # zero) would silently keep the wrong mask.
@@ -1435,7 +1715,7 @@ class CriticalWavenumberTracker(_NormalModeBifurcationTrackerBase):
         problem._set_solved_residual("",False,False)
         self.dVdk,dlambda_dk=self._guess_k_derivative()
         self.mu=float(numpy.imag(dlambda_dk))
-        print("Starting critical wavenumber tracking at",self.mode_parameter,"=",float(self._mode_param.value),
+        print("Starting critical wavenumber tracking at",self.mode_parameter,"=",float(self._mode_param.nondim_value),
               "with dlambda/d("+self.mode_parameter+") =",dlambda_dk,"(its real part is the tangency residual to be driven to zero)")
 
     def get_forced_to_zero_dofs(self):
@@ -1465,6 +1745,34 @@ class CriticalWavenumberTracker(_NormalModeBifurcationTrackerBase):
         prob=self.get_problem()
         rc,ic,kn=self.real_contribution,self.imag_contribution,self.mode_parameter
         V=self.eigenvector*self.eigenscale
+        # The layouts do not exist yet -- this runs from __init__, before the augmentation is
+        # installed -- but patch_matrices needs a first_row, and _patch_first_row() answers 0 when
+        # base_layout is None, which is wrong for a row block that does not start at 0. So the BASE
+        # layout is set here; _refresh_layouts() re-reads it once the augmentation is in.
+        from .distributed_la import RowLayout
+        from .mpi import get_mpi_nproc,get_mpi_any,mpi_allgather_square_csr
+        self.base_layout=RowLayout.base(prob) if prob.is_distributed() else RowLayout.serial(
+            prob._get_n_unaugmented_dofs() or prob.ndof())
+        # This one solve stays REPLICATED, unlike everything else in this class, and the reason is
+        # that it is complex: A = J_c + lambda*M_c with lambda = i*omega. The backend's distributed
+        # solve goes through solve_python_built_distributed, whose contract is real-valued
+        # throughout, so there is no distributed route for it. It is a one-off at construction, so
+        # the matrices are gathered to global squares -- sparsely, via mpi_allgather_square_csr, not
+        # densely -- and every rank then runs the identical algebra on identical data. That also
+        # disposes of the hazard in the try/except below: a rank that threw while the others did not
+        # would deadlock at the next collective, and here the only collectives are the assembly and
+        # the gathers, which are outside the branch, while what remains is rank-deterministic. The
+        # fallback is agreed across the ranks regardless, because "deterministic" is an argument and
+        # get_mpi_any is a guarantee.
+        def _gather(mat):
+            if not self.base_layout.distributed:
+                return mat
+            return mpi_allgather_square_csr(self.base_layout.n,self.base_layout.first_row,
+                                            self.base_layout.nrow_local,mat,
+                                            context="replicating a matrix for the dV/dk guess").tocsr()
+        failure=None
+        sol=None
+        N=self.base_layout.n
         try:
             if self.has_imag:
                 def req(a):
@@ -1488,7 +1796,11 @@ class CriticalWavenumberTracker(_NormalModeBifurcationTrackerBase):
                 JR,MR,dJRdk=self.patch_matrices(eigen=True,J=[JR],M=[MR,dJRdk])
                 Jc,Mc,Jck,Mck=JR,MR,dJRdk,None
                 lam=0.0
-            N=Jc.shape[0]
+            # Gathered here, after the patching and before any branch: these are the collectives,
+            # and they must not sit inside a decision one rank could take differently.
+            Jc,Mc=_gather(Jc),_gather(Mc)
+            Jck=_gather(Jck)
+            Mck=_gather(Mck) if Mck is not None else None
             A=Jc+lam*Mc
             rhs=-(Jck@V+(lam*(Mck@V) if Mck is not None else 0))
             border=Mc@V # dlambda/dk multiplies M_c*V
@@ -1498,10 +1810,20 @@ class CriticalWavenumberTracker(_NormalModeBifurcationTrackerBase):
             sol=numpy.asarray(scipy.sparse.linalg.spsolve(Abord,numpy.hstack([rhs,0]).astype(Abord.dtype))).ravel()
             if not numpy.all(numpy.isfinite(sol)):
                 raise RuntimeError("non-finite solution of the bordered system")
-            return sol[:N],complex(sol[N])
         except Exception as e:
-            print("Could not compute an initial guess for dV/dk ("+str(e)+"), starting from zero instead")
+            failure=e
+        # Collective: every rank falls back, or none does. A rank that proceeded alone would sit in
+        # the first collective of the Newton solve for ever.
+        if get_mpi_nproc()>1:
+            anyfail=get_mpi_any(failure is not None)
+        else:
+            anyfail=failure is not None
+        if anyfail:
+            print("Could not compute an initial guess for dV/dk ("+str(failure)+
+                  "), starting from zero instead")
             return numpy.zeros_like(V),0j
+        assert sol is not None
+        return sol[:N],complex(sol[N])
 
     def define_augmented_dofs(self, dofs):
         # dV/dk is stored already at the eigenscale (the bordered solve above was fed V*eigenscale),
@@ -1573,11 +1895,38 @@ class CriticalWavenumberTracker(_NormalModeBifurcationTrackerBase):
         return res[:nextra],res[nextra:],[Z]*npair
 
     def _zero_matrix(self)->DefaultMatrixType:
-        n=self.get_problem()._get_n_unaugmented_dofs() or self.get_problem().ndof()
-        return scipy.sparse.csr_matrix((n,n))
+        """An empty stand-in for an imaginary contribution the problem does not have.
+
+        Shaped (nrow_local, n), like everything else the multi-assembly returns: a square (n, n)
+        would be the only matrix on this path that was not a row block, and it is added to and
+        multiplied alongside real ones. It is used before the layouts exist too (from
+        _guess_k_derivative, in __init__), hence the fallback to a serial layout rather than
+        self.base_layout.
+        """
+        from .distributed_la import RowLayout
+        layout=self.base_layout
+        if layout is None:
+            prob=self.get_problem()
+            n=prob._get_n_unaugmented_dofs() or prob.ndof()
+            layout=RowLayout.base(prob) if prob.is_distributed() else RowLayout.serial(n)
+        return scipy.sparse.csr_matrix((layout.nrow_local,layout.n))
+
+    def supports_mpi(self)->bool:
+        """Both branches run under MPI, in both regimes.
+
+        The only part of this class that is not row-distributed is the one-off dV/dk guess in
+        __init__, which is complex and therefore gathered -- see _guess_k_derivative. Everything the
+        Newton solve touches is this rank's rows.
+        """
+        return True
+
+    def after_layouts_ready(self):
+        from .distributed_la import DistVector
+        self.V0_local=DistVector.from_global(self.V0,self.base_layout)
+        self.V0_replicated=self.replicated(self.V0)
 
     def _kfd_delta(self)->float:
-        return self.k_fd_step*max(abs(float(self._mode_param.value)),1.0)
+        return self.k_fd_step*max(abs(float(self._mode_param.nondim_value)),1.0)
 
     def _at_k_offset(self,offset:float,build:Callable[[],Any])->Any:
         """Run build() with the mode parameter shifted. It is one of the augmented dofs, i.e. a raw
@@ -1595,20 +1944,32 @@ class CriticalWavenumberTracker(_NormalModeBifurcationTrackerBase):
         # The imaginary contribution is never named here: every request for it goes through
         # _pairs_assemble, which knows whether the problem has one.
         rc,kn=self.real_contribution,self.mode_parameter
-        col=lambda C:self.as_matrix_column(C)
-        row=lambda R:self.as_matrix_row(R)
+        la,base,aug,table=self.la,self.base_layout,self.augmented_layout,self.eqn_table
+        groups=self.group_is_scalar
+        # Row blocks with GLOBAL column indices, so "matrix @ global vector" is already this rank's
+        # block and every product chain below reads exactly as it did serially. What changes is the
+        # three boundaries: the augmented dofs come back as DistVectors and are gathered once per
+        # assembly (the Hessian contraction vectors pay that gather anyway), the inner products
+        # against V0 become allreduces, and hstack/block_array become la.stack/la.block, which place
+        # the blocks through the augmented layout's translation table instead of by naive offset.
+        M_ = lambda m: la.matrix(m,base,base.n)
+        V_ = lambda v: la.vector(v,base)
+        col=lambda C:la.col(V_(C))
+        row=lambda R:la.row(R)
         # Derivative matrices are patched like a mass matrix (rows of forced-zero eigen dofs simply
         # zeroed), NOT like a Jacobian (which additionally gets a 1 on the diagonal). The Jacobian
         # patch turns the eigen row of such a dof into the equation V_j=0; the k- or parameter-
         # derivative of that equation is zero, so putting the identity back there would contradict it.
         if not self.has_imag:
-            Vr,Wr,p,k=self.get_augmented_dofs().split(startindex=1)
+            Vr,Wr,p,k=self.split_vectors(startindex=1)
+            Vr_g,Wr_g=Vr.to_global(),Wr.to_global()
             if not require_jacobian and dparameter is None:
                 R,JR,dJRdk=self.start_multiassembly().R().J(rc).dJdp(kn,rc).assemble()
                 R,=self.patch_residuals(eigen=False,R=[R])
                 JR,dJRdk=self.patch_matrices(eigen=True,J=[JR],M=[dJRdk])
-                return numpy.hstack([R,JR@Vr,dJRdk@Vr+JR@Wr,
-                                     numpy.dot(Vr,self.V0)-self.eigenscale,numpy.dot(Wr,self.V0)])
+                return la.stack([V_(R),V_(JR@Vr_g),V_(dJRdk@Vr_g+JR@Wr_g),
+                                 Vr.dot(self.V0_local)-self.eigenscale,Wr.dot(self.V0_local)],
+                                groups,base,aug,table)
             if not require_jacobian:
                 assert dparameter is not None
                 def _dp_real():
@@ -1621,42 +1982,45 @@ class CriticalWavenumberTracker(_NormalModeBifurcationTrackerBase):
                 dRdp,dJRdp=_dp_real()
                 # d/dsigma of the eigen rows is analytic; d/dsigma of the tangency rows also needs
                 # d2J/dsigma dk, which is not, hence the second pass at a shifted k.
-                dEdp=dJRdp@Vr
+                dEdp=dJRdp@Vr_g
                 delta=self._kfd_delta()
                 _,dJRdp_s=self._at_k_offset(delta,_dp_real)
-                dFdp=(dJRdp_s@Vr-dEdp)/delta+dJRdp@Wr
-                return numpy.hstack([dRdp,dEdp,dFdp,0.0,0.0])
+                dFdp=(dJRdp_s@Vr_g-dEdp)/delta+dJRdp@Wr_g
+                return la.stack([V_(dRdp),V_(dEdp),V_(dFdp),0.0,0.0],groups,base,aug,table)
             assert dparameter is None, "dparameter not supported for require_jacobian=True"
             assm=self.start_multiassembly().R().J().dRdp(self.parameter)
-            assm.J(rc).dJdp(self.parameter,rc).dJdp(kn,rc).dJdU(Vr,rc).dJdU(Wr,rc)
+            assm.J(rc).dJdp(self.parameter,rc).dJdp(kn,rc).dJdU(Vr_g,rc).dJdU(Wr_g,rc)
             R,J,dRdp,JR,dJRdp,dJRdk,HVr,HWr=assm.assemble()
             R,=self.patch_residuals(eigen=False,R=[R])
             J,=self.patch_matrices(eigen=False,J=[J])
             JR,dJRdp,dJRdk,HVr,HWr=self.patch_matrices(eigen=True,J=[JR],M=[dJRdp,dJRdk,HVr,HWr])
-            dEdU,dEdp,dEdk=HVr,dJRdp@Vr,dJRdk@Vr
+            dEdU,dEdp,dEdk=HVr,dJRdp@Vr_g,dJRdk@Vr_g
             if self.exact_k_derivative_jacobian:
                 def _shifted_real():
-                    a=self.start_multiassembly().dJdp(self.parameter,rc).dJdp(kn,rc).dJdU(Vr,rc)
+                    a=self.start_multiassembly().dJdp(self.parameter,rc).dJdp(kn,rc).dJdU(Vr_g,rc)
                     s_dJRdp,s_dJRdk,s_HVr=a.assemble()
                     s_dJRdp,s_dJRdk,s_HVr=self.patch_matrices(eigen=True,J=[JR],M=[s_dJRdp,s_dJRdk,s_HVr])[1:]
-                    return s_HVr,s_dJRdp@Vr,s_dJRdk@Vr
+                    return s_HVr,s_dJRdp@Vr_g,s_dJRdk@Vr_g
                 delta=self._kfd_delta()
                 s_dEdU,s_dEdp,s_dEdk=self._at_k_offset(delta,_shifted_real)
                 dkdEdU,dkdEdp,dkdEdk=(s_dEdU-dEdU)/delta,(s_dEdp-dEdp)/delta,(s_dEdk-dEdk)/delta
             else:
                 dkdEdU,dkdEdp,dkdEdk=0*dEdU,0*dEdp,0*dEdk
-            Raug=numpy.hstack([R,JR@Vr,dJRdk@Vr+JR@Wr,
-                               numpy.dot(Vr,self.V0)-self.eigenscale,numpy.dot(Wr,self.V0)])
-            Jaug=scipy.sparse.block_array([
-                [J,        None,   None, col(dRdp),  None],
-                [dEdU,     JR,     None, col(dEdp),  col(dEdk)],
-                [dkdEdU+HWr,dJRdk, JR,   col(dkdEdp+dJRdp@Wr),col(dkdEdk+dJRdk@Wr)],
-                [None,     row(self.V0),None,None,   None],
-                [None,     None,   row(self.V0),None,None]]).tocsr()
+            Raug=la.stack([V_(R),V_(JR@Vr_g),V_(dJRdk@Vr_g+JR@Wr_g),
+                           Vr.dot(self.V0_local)-self.eigenscale,Wr.dot(self.V0_local)],
+                          groups,base,aug,table)
+            V0r=self.V0_replicated
+            Jaug=la.block([
+                [M_(J),            None,        None,     col(dRdp),               None],
+                [M_(dEdU),         M_(JR),      None,     col(dEdp),               col(dEdk)],
+                [M_(dkdEdU+HWr),   M_(dJRdk),   M_(JR),   col(dkdEdp+dJRdp@Wr_g),  col(dkdEdk+dJRdk@Wr_g)],
+                [None,             row(V0r),    None,     None,                    None],
+                [None,             None,        row(V0r), None,                    None]],
+                groups,base,aug,table)
             return Raug,Jaug #type:ignore
         else:
-            Vr,Vi,Wr,Wi,p,omega_a,k,mu_a=self.get_augmented_dofs().split(startindex=1)
-            omega,mu=float(omega_a[0]),float(mu_a[0])
+            Vr,Vi,Wr,Wi,p,omega,k,mu=self.split_vectors(startindex=1)
+            Vr_g,Vi_g,Wr_g,Wi_g=Vr.to_global(),Vi.to_global(),Wr.to_global(),Wi.to_global()
             def _plain():
                 _,re_,im_=self._pairs_assemble(lambda a,c:a.J(c).M(c).dJdp(kn,c).dMdp(kn,c))
                 JR,MR,dJRdk,dMRdk=re_
@@ -1666,13 +2030,14 @@ class CriticalWavenumberTracker(_NormalModeBifurcationTrackerBase):
                 R,=self.start_multiassembly().R().assemble()
                 R,=self.patch_residuals(eigen=False,R=[R])
                 JR,JI,MR,MI,dJRdk,dJIdk,dMRdk,dMIdk=_plain()
-                Er,Ei=self._cplx_rows(self._matvec((JR,JI,MR,MI),Vr,Vi),omega)
-                Pr,Pi=self._cplx_rows(self._matvec((dJRdk,dJIdk,dMRdk,dMIdk),Vr,Vi),omega)
-                Qr,Qi=self._cplx_rows(self._matvec((JR,JI,MR,MI),Wr,Wi),omega)
-                Owr,Owi=self._omega_rows(MR,MI,Vr,Vi)
-                return numpy.hstack([R,Er,Ei,Pr+Qr+mu*Owr,Pi+Qi+mu*Owi,
-                                     numpy.dot(Vr,self.V0)-self.eigenscale,numpy.dot(Vi,self.V0),
-                                     numpy.dot(Wr,self.V0),numpy.dot(Wi,self.V0)])
+                Er,Ei=self._cplx_rows(self._matvec((JR,JI,MR,MI),Vr_g,Vi_g),omega)
+                Pr,Pi=self._cplx_rows(self._matvec((dJRdk,dJIdk,dMRdk,dMIdk),Vr_g,Vi_g),omega)
+                Qr,Qi=self._cplx_rows(self._matvec((JR,JI,MR,MI),Wr_g,Wi_g),omega)
+                Owr,Owi=self._omega_rows(MR,MI,Vr_g,Vi_g)
+                return la.stack([V_(R),V_(Er),V_(Ei),V_(Pr+Qr+mu*Owr),V_(Pi+Qi+mu*Owi),
+                                 Vr.dot(self.V0_local)-self.eigenscale,Vi.dot(self.V0_local),
+                                 Wr.dot(self.V0_local),Wi.dot(self.V0_local)],
+                                groups,base,aug,table)
             if not require_jacobian:
                 assert dparameter is not None
                 def _dp():
@@ -1684,15 +2049,16 @@ class CriticalWavenumberTracker(_NormalModeBifurcationTrackerBase):
                     _,dJRdp,dJIdp,dMRdp,dMIdp=self.patch_matrices(eigen=True,J=[re_[0]],M=[re_[0],im_[0],re_[1],im_[1]])
                     return dRdp,(dJRdp,dJIdp,dMRdp,dMIdp)
                 dRdp,dmats=_dp()
-                dEr,dEi=self._cplx_rows(self._matvec(dmats,Vr,Vi),omega)
-                dQr,dQi=self._cplx_rows(self._matvec(dmats,Wr,Wi),omega)
-                dOwr,dOwi=self._omega_rows(dmats[2],dmats[3],Vr,Vi)
+                dEr,dEi=self._cplx_rows(self._matvec(dmats,Vr_g,Vi_g),omega)
+                dQr,dQi=self._cplx_rows(self._matvec(dmats,Wr_g,Wi_g),omega)
+                dOwr,dOwi=self._omega_rows(dmats[2],dmats[3],Vr_g,Vi_g)
                 delta=self._kfd_delta()
                 _,smats=self._at_k_offset(delta,_dp)
-                sEr,sEi=self._cplx_rows(self._matvec(smats,Vr,Vi),omega)
+                sEr,sEi=self._cplx_rows(self._matvec(smats,Vr_g,Vi_g),omega)
                 dFr=(sEr-dEr)/delta+dQr+mu*dOwr
                 dFi=(sEi-dEi)/delta+dQi+mu*dOwi
-                return numpy.hstack([dRdp,dEr,dEi,dFr,dFi,0,0,0,0])
+                return la.stack([V_(dRdp),V_(dEr),V_(dEi),V_(dFr),V_(dFi),0.0,0.0,0.0,0.0],
+                                groups,base,aug,table)
             assert dparameter is None, "dparameter not supported for require_jacobian=True"
             R,J,dRdp=self.start_multiassembly().R().J().dRdp(self.parameter).assemble()
             R,=self.patch_residuals(eigen=False,R=[R])
@@ -1700,8 +2066,8 @@ class CriticalWavenumberTracker(_NormalModeBifurcationTrackerBase):
             JR,JI,MR,MI,dJRdk,dJIdk,dMRdk,dMIdk=_plain()
             def _add_param_and_hessians(a,c):
                 a.dJdp(self.parameter,c).dMdp(self.parameter,c)
-                a.dJdU(Vr,c).dJdU(Vi,c).dMdU(Vr,c).dMdU(Vi,c)
-                a.dJdU(Wr,c).dJdU(Wi,c).dMdU(Wr,c).dMdU(Wi,c)
+                a.dJdU(Vr_g,c).dJdU(Vi_g,c).dMdU(Vr_g,c).dMdU(Vi_g,c)
+                a.dJdU(Wr_g,c).dJdU(Wi_g,c).dMdU(Wr_g,c).dMdU(Wi_g,c)
             _,gr,gi=self._pairs_assemble(_add_param_and_hessians)
             gr=self.patch_matrices(eigen=True,J=[JR],M=list(gr))[1:]
             gi=self.patch_matrices(eigen=True,J=[JR],M=list(gi))[1:]
@@ -1713,19 +2079,19 @@ class CriticalWavenumberTracker(_NormalModeBifurcationTrackerBase):
             HW=[gr[6],gr[7],gi[6],gi[7],gr[8],gr[9],gi[8],gi[9]]
             hess=lambda H:self._pairs(H)
             dEdU_re,dEdU_im=self._cplx_rows(hess(HV),omega)
-            dEdp_re,dEdp_im=self._cplx_rows(self._matvec((dJRdp,dJIdp,dMRdp,dMIdp),Vr,Vi),omega)
-            Pr,Pi=self._cplx_rows(self._matvec((dJRdk,dJIdk,dMRdk,dMIdk),Vr,Vi),omega)
+            dEdp_re,dEdp_im=self._cplx_rows(self._matvec((dJRdp,dJIdp,dMRdp,dMIdp),Vr_g,Vi_g),omega)
+            Pr,Pi=self._cplx_rows(self._matvec((dJRdk,dJIdk,dMRdk,dMIdk),Vr_g,Vi_g),omega)
             if self.exact_k_derivative_jacobian:
                 delta=self._kfd_delta()
                 def _add_shifted(s,c):
                     s.dJdp(kn,c).dMdp(kn,c).dJdp(self.parameter,c).dMdp(self.parameter,c)
-                    s.dJdU(Vr,c).dJdU(Vi,c).dMdU(Vr,c).dMdU(Vi,c)
+                    s.dJdU(Vr_g,c).dJdU(Vi_g,c).dMdU(Vr_g,c).dMdU(Vi_g,c)
                 def _shifted():
                     _,sr,si=self._pairs_assemble(_add_shifted)
                     sr=self.patch_matrices(eigen=True,J=[JR],M=list(sr))[1:]
                     si=self.patch_matrices(eigen=True,J=[JR],M=list(si))[1:]
-                    sP=self._cplx_rows(self._matvec((sr[0],si[0],sr[1],si[1]),Vr,Vi),omega)
-                    sdEdp=self._cplx_rows(self._matvec((sr[2],si[2],sr[3],si[3]),Vr,Vi),omega)
+                    sP=self._cplx_rows(self._matvec((sr[0],si[0],sr[1],si[1]),Vr_g,Vi_g),omega)
+                    sdEdp=self._cplx_rows(self._matvec((sr[2],si[2],sr[3],si[3]),Vr_g,Vi_g),omega)
                     sdEdU=self._cplx_rows(hess([sr[4],sr[5],si[4],si[5],sr[6],sr[7],si[6],si[7]]),omega)
                     return sP,sdEdp,sdEdU
                 sP,sdEdp,sdEdU=self._at_k_offset(delta,_shifted)
@@ -1737,15 +2103,15 @@ class CriticalWavenumberTracker(_NormalModeBifurcationTrackerBase):
                 dkdEdp=(0*dEdp_re,0*dEdp_im)
                 dkdEdU=(0*dEdU_re,0*dEdU_im)
             # Everything below is analytic.
-            Qr,Qi=self._cplx_rows(self._matvec((JR,JI,MR,MI),Wr,Wi),omega)
-            Er,Ei=self._cplx_rows(self._matvec((JR,JI,MR,MI),Vr,Vi),omega)
-            Owr,Owi=self._omega_rows(MR,MI,Vr,Vi)               # dE/domega, and dF/dmu
-            Owr_W,Owi_W=self._omega_rows(MR,MI,Wr,Wi)           # dE/domega with V->W
-            Owr_k,Owi_k=self._omega_rows(dMRdk,dMIdk,Vr,Vi)     # d/dk of dE/domega (analytic)
-            Owr_p,Owi_p=self._omega_rows(dMRdp,dMIdp,Vr,Vi)     # d/dparameter of dE/domega
+            Qr,Qi=self._cplx_rows(self._matvec((JR,JI,MR,MI),Wr_g,Wi_g),omega)
+            Er,Ei=self._cplx_rows(self._matvec((JR,JI,MR,MI),Vr_g,Vi_g),omega)
+            Owr,Owi=self._omega_rows(MR,MI,Vr_g,Vi_g)               # dE/domega, and dF/dmu
+            Owr_W,Owi_W=self._omega_rows(MR,MI,Wr_g,Wi_g)           # dE/domega with V->W
+            Owr_k,Owi_k=self._omega_rows(dMRdk,dMIdk,Vr_g,Vi_g)     # d/dk of dE/domega (analytic)
+            Owr_p,Owi_p=self._omega_rows(dMRdp,dMIdp,Vr_g,Vi_g)     # d/dparameter of dE/domega
             dEdU_W_re,dEdU_W_im=self._cplx_rows(hess(HW),omega)
-            dEdp_W_re,dEdp_W_im=self._cplx_rows(self._matvec((dJRdp,dJIdp,dMRdp,dMIdp),Wr,Wi),omega)
-            P_W_re,P_W_im=self._cplx_rows(self._matvec((dJRdk,dJIdk,dMRdk,dMIdk),Wr,Wi),omega)
+            dEdp_W_re,dEdp_W_im=self._cplx_rows(self._matvec((dJRdp,dJIdp,dMRdp,dMIdp),Wr_g,Wi_g),omega)
+            P_W_re,P_W_im=self._cplx_rows(self._matvec((dJRdk,dJIdk,dMRdk,dMIdk),Wr_g,Wi_g),omega)
             # d/du of dE/domega, i.e. the mass-matrix half of the Hessian combination
             OwU_re,OwU_im=-(HV[5]+HV[6]),HV[4]-HV[7]
             # dE/dV blocks, and their k-derivative, which IS analytic (the primed matrices)
@@ -1753,42 +2119,52 @@ class CriticalWavenumberTracker(_NormalModeBifurcationTrackerBase):
             EVi_re,EVi_im=-JI-omega*MR,JR-omega*MI
             kEVr_re,kEVr_im=dJRdk-omega*dMIdk,dJIdk+omega*dMRdk
             kEVi_re,kEVi_im=-dJIdk-omega*dMRdk,dJRdk-omega*dMIdk
-            Raug=numpy.hstack([R,Er,Ei,Pr+Qr+mu*Owr,Pi+Qi+mu*Owi,
-                               numpy.dot(Vr,self.V0)-self.eigenscale,numpy.dot(Vi,self.V0),
-                               numpy.dot(Wr,self.V0),numpy.dot(Wi,self.V0)])
-            Jaug=scipy.sparse.block_array([
+            Raug=la.stack([V_(R),V_(Er),V_(Ei),V_(Pr+Qr+mu*Owr),V_(Pi+Qi+mu*Owi),
+                           Vr.dot(self.V0_local)-self.eigenscale,Vi.dot(self.V0_local),
+                           Wr.dot(self.V0_local),Wi.dot(self.V0_local)],
+                          groups,base,aug,table)
+            V0r=self.V0_replicated
+            Jaug=la.block([
                 # u                        Vr                   Vi                   Wr        Wi        gamma                            omega                    k                          mu
-                [J,                        None,                None,                None,     None,     col(dRdp),                       None,                    None,                      None],
-                [dEdU_re,                  EVr_re,              EVi_re,              None,     None,     col(dEdp_re),                    col(Owr),                col(Pr),                   None],
-                [dEdU_im,                  EVr_im,              EVi_im,              None,     None,     col(dEdp_im),                    col(Owi),                col(Pi),                   None],
-                [dkdEdU[0]+dEdU_W_re+mu*OwU_re, kEVr_re-mu*MI,  kEVi_re-mu*MR,       EVr_re,   EVi_re,   col(dkdEdp[0]+dEdp_W_re+mu*Owr_p),col(Owr_k+Owr_W),       col(dkP[0]+P_W_re+mu*Owr_k),col(Owr)],
-                [dkdEdU[1]+dEdU_W_im+mu*OwU_im, kEVr_im+mu*MR,  kEVi_im-mu*MI,       EVr_im,   EVi_im,   col(dkdEdp[1]+dEdp_W_im+mu*Owi_p),col(Owi_k+Owi_W),       col(dkP[1]+P_W_im+mu*Owi_k),col(Owi)],
-                [None,row(self.V0),None,None,None,None,None,None,None],
-                [None,None,row(self.V0),None,None,None,None,None,None],
-                [None,None,None,row(self.V0),None,None,None,None,None],
-                [None,None,None,None,row(self.V0),None,None,None,None]]).tocsr()
+                [M_(J),                        None,                None,                None,     None,     col(dRdp),                       None,                    None,                      None],
+                [M_(dEdU_re),                  M_(EVr_re),          M_(EVi_re),          None,     None,     col(dEdp_re),                    col(Owr),                col(Pr),                   None],
+                [M_(dEdU_im),                  M_(EVr_im),          M_(EVi_im),          None,     None,     col(dEdp_im),                    col(Owi),                col(Pi),                   None],
+                [M_(dkdEdU[0]+dEdU_W_re+mu*OwU_re), M_(kEVr_re-mu*MI), M_(kEVi_re-mu*MR), M_(EVr_re), M_(EVi_re), col(dkdEdp[0]+dEdp_W_re+mu*Owr_p),col(Owr_k+Owr_W),       col(dkP[0]+P_W_re+mu*Owr_k),col(Owr)],
+                [M_(dkdEdU[1]+dEdU_W_im+mu*OwU_im), M_(kEVr_im+mu*MR), M_(kEVi_im-mu*MI), M_(EVr_im), M_(EVi_im), col(dkdEdp[1]+dEdp_W_im+mu*Owi_p),col(Owi_k+Owi_W),       col(dkP[1]+P_W_im+mu*Owi_k),col(Owi)],
+                [None,row(V0r),None,None,None,None,None,None,None],
+                [None,None,row(V0r),None,None,None,None,None,None],
+                [None,None,None,row(V0r),None,None,None,None,None],
+                [None,None,None,None,row(V0r),None,None,None,None]],
+                groups,base,aug,table)
             return Raug,Jaug #type:ignore
-
     def actions_after_successful_newton_solve(self):
         prob=self.get_problem()
         if self.has_imag:
-            Vr,Vi,Wr,Wi,p,omega,k,mu=self.get_augmented_dofs().split(startindex=1)
-            self.store_eigenvector({(1j*omega[0]):(numpy.array(Vr)+numpy.array(Vi)*1j)})
+            Vr,Vi,Wr,Wi,p,omega,k,mu=self.split_vectors(startindex=1)
+            # store_eigenvector's contract is a globally replicated vector at full length: every
+            # consumer indexes it by global equation number.
+            self.store_eigenvector({(1j*omega):(Vr.to_global()+Vi.to_global()*1j)})
         else:
-            Vr,Wr,p,k=self.get_augmented_dofs().split(startindex=1)
-            self.store_eigenvector({0.0:numpy.array(Vr)})
+            Vr,Wr,p,k=self.split_vectors(startindex=1)
+            self.store_eigenvector({0.0:numpy.array(Vr.to_global())})
         # store_eigenvector clears the mode bookkeeping; put the wavenumber we just found back, so
         # that get_last_eigenmodes_k()/get_last_eigenmodes_m() still describes the stored
         # eigenvector. The azimuthal one is deliberately NOT cast to an integer here: it is a real
         # unknown of this system, and rounding it would report something that was never solved for.
         if self.azimuthal:
-            prob._last_eigenvalues_m=numpy.array([k[0]])
+            prob._last_eigenvalues_m=numpy.array([k])
         else:
-            prob._last_eigenvalues_k=numpy.array([k[0]])
+            prob._last_eigenvalues_k=numpy.array([k])
 
     def get_critical_mode(self)->float:
-        """The converged mode unknown: the Cartesian wavenumber k or the (real) azimuthal mode m."""
-        return float(self.get_augmented_dofs().split(startindex=1)[-2 if self.has_imag else -1][0])
+        """The converged mode unknown: the Cartesian wavenumber k or the (real) azimuthal mode m.
+
+        Through split_vectors, which hands a scalar group back as a plain float on every rank. The
+        scalars live on rank 0 alone in the augmented layout, so indexing a raw split() block would
+        be an IndexError everywhere else; PythonAugmentationSyncHandler is what makes the value
+        itself agree across the ranks after each Newton update.
+        """
+        return float(self.split_vectors(startindex=1)[-2 if self.has_imag else -1])
 
     def get_critical_wavenumber(self)->float:
         """The critical Cartesian wavenumber k, non-dimensional -- divide by the spatial scaling for
@@ -1808,7 +2184,7 @@ class CriticalWavenumberTracker(_NormalModeBifurcationTrackerBase):
         """Imaginary part of the neutral eigenvalue; zero for a stationary instability."""
         if not self.has_imag:
             return 0.0
-        return float(self.get_augmented_dofs().split(startindex=1)[-3][0])
+        return float(self.split_vectors(startindex=1)[-3])
 
     def get_dlambda_dmode(self)->complex:
         """dlambda/dk (or dlambda/dm) at the critical point. Its real part is zero by construction --
@@ -1834,43 +2210,57 @@ class RealEigenbranchTracker(CustomBifurcationTracker):
         self.nonlinear_length_constraint=nonlinear_length_constraint
         self.V0=self.eigenvector/numpy.linalg.norm(self.eigenvector)
     
+    def supports_mpi(self)->bool:
+        return True
+
     def define_augmented_dofs(self, dofs):
         dofs.add_vector(self.eigenvector*self.eigenscale)
         dofs.add_scalar(self.lambda_Re0)
-        
-    def get_residuals_and_jacobian(self,require_jacobian:bool,dparameter:str | None=None)->NPFloatArray | tuple[NPFloatArray, DefaultMatrixType]: # type: ignore[override] # the base's overloads narrow the return by require_jacobian; every implementation here is the general one
-        V,lam=self.get_augmented_dofs().split(startindex=1)
-        lam=lam[0]
+
+    def after_layouts_ready(self):
+        from .distributed_la import DistVector
+        self.V0_local=DistVector.from_global(self.V0,self.base_layout)
+        self.V0_replicated=self.replicated(self.V0)
+
+    def get_residuals_and_jacobian(self,require_jacobian:bool,dparameter:str | None=None): # type: ignore[override] # the base's overloads narrow the return by require_jacobian; every implementation here is the general one
+        la,base,aug,table=self.la,self.base_layout,self.augmented_layout,self.eqn_table
+        groups=self.group_is_scalar
+        V,lam=self.split_vectors(1)
         assembly=self.start_multiassembly()
         HJV=None
         HMV=None
         if require_jacobian:
             assert dparameter is None, "dparameter not supported for require_jacobian=True"
-            R,J,M,HJV,HMV=assembly.R().J().M().dJdU(V).dMdU(V).assemble()
+            Vg=V.to_global() # the contraction vector crosses into C++ by GLOBAL equation number
+            R,J,M,HJV,HMV=assembly.R().J().M().dJdU(Vg).dMdU(Vg).assemble()
         else:
             if dparameter is not None:
                 dRdp,dJdp,dMdp=assembly.dRdp(dparameter).dJdp(dparameter).dMdp(dparameter).assemble()
-                return numpy.hstack([dRdp,lam*dMdp@V+dJdp@V,0])
+                dJm=la.matrix(dJdp,base,base.n); dMm=la.matrix(dMdp,base,base.n)
+                return la.stack([la.vector(dRdp,base),dMm.matvec(V)*lam+dJm.matvec(V),0.0],
+                                groups,base,aug,table)
 
             R,J,M=assembly.R().J().M().assemble()
 
+        Jm=la.matrix(J,base,base.n); Mm=la.matrix(M,base,base.n)
         nl=self.nonlinear_length_constraint
-        Raug=numpy.hstack([R,lam*M@V+J@V,numpy.dot(V,V if nl else self.V0)-self.eigenscale*(self.eigenscale if nl else 1)])
+        length=V.dot(V if nl else self.V0_local)-self.eigenscale*(self.eigenscale if nl else 1)
+        Raug=la.stack([la.vector(R,base),Mm.matvec(V)*lam+Jm.matvec(V),length],groups,base,aug,table)
         if require_jacobian:
             assert HJV is not None and HMV is not None
-            col=lambda C:self.as_matrix_column(C)
-            row=lambda R:self.as_matrix_row(R)
-            Jaug=scipy.sparse.block_array(
-                [[J,None,None],
-                 [lam*HMV+HJV,lam*M+J,col(M@V)],
-                 [None,row(2*V if nl else self.V0),None]]).tocsr()            
+            HJVm=la.matrix(HJV,base,base.n); HMVm=la.matrix(HMV,base,base.n)
+            rowvec=self.replicated(V*2.0) if nl else self.V0_replicated
+            Jaug=la.block(
+                [[Jm,None,None],
+                 [HMVm*lam+HJVm,Mm*lam+Jm,la.col(Mm.matvec(V))],
+                 [None,la.row(rowvec),None]],groups,base,aug,table)
             return Raug,Jaug #type:ignore
         else:
             return Raug
 
     def actions_after_successful_newton_solve(self)->None:
-        Vr,lam=self.get_augmented_dofs().split(startindex=1)
-        self.store_eigenvector({lam[0]:numpy.array(Vr)})        
+        Vr,lam=self.split_vectors(1)
+        self.store_eigenvector({lam:numpy.array(Vr.to_global())})        
 
 
 
@@ -1887,15 +2277,24 @@ class ComplexEigenbranchTracker(CustomBifurcationTracker):
         self.nonlinear_length_constraint=nonlinear_length_constraint
         self.V0=numpy.real(self.eigenvector)/numpy.linalg.norm(numpy.real(self.eigenvector))
     
+    def supports_mpi(self)->bool:
+        return True
+
     def define_augmented_dofs(self, dofs):
         dofs.add_vector(numpy.real(self.eigenvector)*self.eigenscale)
         dofs.add_vector(numpy.imag(self.eigenvector)*self.eigenscale)
         dofs.add_scalar(self.lambda_Re0)
         dofs.add_scalar(self.omega0)
-        
-    def get_residuals_and_jacobian(self,require_jacobian:bool,dparameter:str | None=None)->NPFloatArray | tuple[NPFloatArray, DefaultMatrixType]: # type: ignore[override] # the base's overloads narrow the return by require_jacobian; every implementation here is the general one
-        Vr,Vi,lam,omega=self.get_augmented_dofs().split(startindex=1)
-        lam,omega=lam[0],omega[0]
+
+    def after_layouts_ready(self):
+        from .distributed_la import DistVector
+        self.V0_local=DistVector.from_global(self.V0,self.base_layout)
+        self.V0_replicated=self.replicated(self.V0)
+
+    def get_residuals_and_jacobian(self,require_jacobian:bool,dparameter:str | None=None): # type: ignore[override] # the base's overloads narrow the return by require_jacobian; every implementation here is the general one
+        la,base,aug,table=self.la,self.base_layout,self.augmented_layout,self.eqn_table
+        groups=self.group_is_scalar
+        Vr,Vi,lam,omega=self.split_vectors(1)
         assembly=self.start_multiassembly()
         HJVr=None
         HJVi=None
@@ -1903,33 +2302,50 @@ class ComplexEigenbranchTracker(CustomBifurcationTracker):
         HMVi=None
         if require_jacobian:
             assert dparameter is None, "dparameter not supported for require_jacobian=True"
-            R,J,M,HJVr,HJVi,HMVr,HMVi=assembly.R().J().M().dJdU(Vr).dJdU(Vi).dMdU(Vr).dMdU(Vi).assemble()
+            Vrg,Vig=Vr.to_global(),Vi.to_global() # contraction vectors are indexed globally in C++
+            R,J,M,HJVr,HJVi,HMVr,HMVi=assembly.R().J().M().dJdU(Vrg).dJdU(Vig).dMdU(Vrg).dMdU(Vig).assemble()
         else:
             if dparameter is not None:
                 dRdp,dJdp,dMdp=assembly.dRdp(dparameter).dJdp(dparameter).dMdp(dparameter).assemble()
-                return numpy.hstack([dRdp,dMdp@(lam*Vr-omega*Vi)+dJdp@Vr,dMdp@(lam*Vi+omega*Vr)+dJdp@Vi, 0,0])
+                dJm=la.matrix(dJdp,base,base.n); dMm=la.matrix(dMdp,base,base.n)
+                return la.stack([la.vector(dRdp,base),
+                                 dMm.matvec(Vr*lam-Vi*omega)+dJm.matvec(Vr),
+                                 dMm.matvec(Vi*lam+Vr*omega)+dJm.matvec(Vi),0.0,0.0],
+                                groups,base,aug,table)
 
             R,J,M=assembly.R().J().M().assemble()
 
+        Jm=la.matrix(J,base,base.n); Mm=la.matrix(M,base,base.n)
         nl=self.nonlinear_length_constraint
-        Raug=numpy.hstack([R,M@(lam*Vr-omega*Vi)+J@Vr,M@(lam*Vi+omega*Vr)+J@Vi, numpy.dot(Vr,Vr if nl else self.V0)-self.eigenscale*(self.eigenscale if nl else 1),numpy.dot(Vi,Vr if nl else self.V0)])
+        lengthR=Vr.dot(Vr if nl else self.V0_local)-self.eigenscale*(self.eigenscale if nl else 1)
+        lengthI=Vi.dot(Vr if nl else self.V0_local)
+        Raug=la.stack([la.vector(R,base),
+                       Mm.matvec(Vr*lam-Vi*omega)+Jm.matvec(Vr),
+                       Mm.matvec(Vi*lam+Vr*omega)+Jm.matvec(Vi),
+                       lengthR,lengthI],groups,base,aug,table)
         if require_jacobian:
             assert HJVr is not None and HJVi is not None and HMVr is not None and HMVi is not None
-            col=lambda C:self.as_matrix_column(C)
-            row=lambda R:self.as_matrix_row(R)
-            Jaug=scipy.sparse.block_array(
-                [[J,None,None,None,None],
-                 [lam*HMVr-omega*HMVi+HJVr,lam*M+J,-omega*M, col(M@Vr),col(-M@Vi)],
-                 [lam*HMVi+omega*HMVr+HJVi,omega*M,lam*M+J, col(M@Vi),col(M@Vr)],
-                 [None,row(2*Vr if nl else self.V0),None,None,None],
-                 [None,row(Vi) if nl else None,row(Vr if nl else self.V0),None,None]]).tocsr()            
+            HJrm=la.matrix(HJVr,base,base.n); HJim=la.matrix(HJVi,base,base.n)
+            HMrm=la.matrix(HMVr,base,base.n); HMim=la.matrix(HMVi,base,base.n)
+            rowVr=self.replicated(Vr*2.0) if nl else self.V0_replicated
+            rowVi=self.replicated(Vi) if nl else None
+            rowVr2=self.replicated(Vr) if nl else self.V0_replicated
+            Jaug=la.block(
+                [[Jm,None,None,None,None],
+                 [HMrm*lam+HMim*(-omega)+HJrm,Mm*lam+Jm,Mm*(-omega),
+                  la.col(Mm.matvec(Vr)),la.col(Mm.matvec(Vi)*(-1.0))],
+                 [HMim*lam+HMrm*omega+HJim,Mm*omega,Mm*lam+Jm,
+                  la.col(Mm.matvec(Vi)),la.col(Mm.matvec(Vr))],
+                 [None,la.row(rowVr),None,None,None],
+                 [None,la.row(rowVi) if rowVi is not None else None,la.row(rowVr2),None,None]],
+                groups,base,aug,table)
             return Raug,Jaug #type:ignore
         else:
             return Raug
 
     def actions_after_successful_newton_solve(self)->None:
-        Vr,Vi,lam,omg=self.get_augmented_dofs().split(startindex=1)
-        self.store_eigenvector({lam[0]+1j*omg[0]:numpy.array(Vr)+numpy.array(Vi)*1j})
+        Vr,Vi,lam,omg=self.split_vectors(1)
+        self.store_eigenvector({lam+1j*omg:Vr.to_global()+Vi.to_global()*1j})
         
 
 
@@ -2423,25 +2839,42 @@ class DeflationAssemblyHandler(AugmentedAssemblyHandler):
     def clear_known_solutions(self):
         self.operator.clear_known_solutions()
 
+    def supports_mpi(self)->bool:
+        # Everything here is row-local: the residual is scaled by a SCALAR (so correct on any
+        # distribution and needing no communication, which is the whole reason deflation can ride on
+        # the ordinary assembly) and the Jacobian is passed through untouched. The only reduction is
+        # inside DeflationOperator, which has been MPI-aware all along.
+        return True
+
     def get_residuals_and_jacobian(self, require_jacobian, dparameter = None):
         if dparameter is not None:
             raise NotImplementedError("dparameter is not implemented for deflation")
+        la,base=self.la,self.base_layout
         assm=self.start_multiassembly()
         M=self.operator.residual_scale()
         if require_jacobian:
             R,J=assm.R().J().assemble()
             # J is deliberately NOT deflated: the deflated Jacobian is a rank-one update of it, and
             # custom_solve_routine() applies that update's effect as a scalar rescale of the step.
-            return numpy.array(R)*M,J
+            #
+            # Returned as backend objects rather than raw arrays so that the row block is DECLARED:
+            # a raw return is read as the whole global system, which it is under a replicated mpirun
+            # but not under --distribute.
+            return la.vector(numpy.array(R)*M,base),la.matrix(J,base,base.n)
         else:
             R,=assm.R().assemble()
-            return numpy.array(R)*M
+            return la.vector(numpy.array(R)*M,base)
 
     def has_custom_solve_routine(self):
         return True
 
-    def custom_solve_routine(self, solve_Jx_b:Callable[[NPFloatArray],NPFloatArray], b:NPFloatArray) -> NPFloatArray:
-        return self.operator.rescale_newton_step(solve_Jx_b(b))
+    def custom_solve_routine(self, solve_Jx_b:Callable[[NPFloatArray],NPFloatArray], b:NPFloatArray,
+                             first_row:int=0, reduce_dot:bool=False) -> NPFloatArray:
+        # The offsets have to be passed on. rescale_newton_step() dots the deflation gradient against
+        # the increment, and under --distribute that is a reduction over a row BLOCK: with the
+        # defaults it would sum the wrong entries on every rank but the first and return a plausible
+        # wrong rescale, exactly what _postprocess_newton_step() threads them to avoid.
+        return self.operator.rescale_newton_step(solve_Jx_b(b),first_row=first_row,reduce_dot=reduce_dot)
 
 
 class NormalFormCalculator:
@@ -2567,11 +3000,44 @@ class NormalFormCalculator:
         The SINGULAR solves of the real branch-point normal form do NOT come here -- see
         :py:meth:`bordered_la_solve`.
         """
-        res= scipy.sparse.linalg.spsolve(A,rhs)# TODO: Improve here to use e.g. Pardiso (however, requires complex support)                   
+        # Stays on spsolve, and the TODO it used to carry is answered here rather than left open:
+        # this routine is COMPLEX. psi200 solves (2j*omega*M - L), so routing it through
+        # LinearAlgebraBackend.solve -- i.e. solve_python_built_distributed -- is not possible, that
+        # contract being real-valued throughout (it returns float64 and PETSc would need a complex
+        # build to do otherwise). bordered_la_solve below IS real and does go through the backend.
+        res= scipy.sparse.linalg.spsolve(A,rhs)
         if numpy.isnan(numpy.sum(res)): #type:ignore
             print("Matrix rank warning. Going for a least squares solution")
             res=scipy.sparse.linalg.lsqr(A,rhs,atol=1e-13,btol=1e-13)[0] #type:ignore
         return res
+
+      def _solve_bordered_real(self,A,b):
+        """Factorise the bordered normal-form system through the configured linear solver.
+
+        Through :py:meth:`LinearAlgebraBackend.solve` on a SERIAL layout, not through spsolve. The
+        system itself is replicated by design -- ``pencil()`` allgathers to square and every rank
+        then runs identical algebra, which is what the correctness argument in bordered_la_solve
+        rests on -- so a serial layout is the honest description of it and the backend does the
+        right thing with it in every regime (under mpirun it imposes a split, contributes a slice
+        and replicates the answer). What this buys is that the solve goes through whatever the
+        problem is configured with, MUMPS included; spsolve meant SuperLU unconditionally, and this
+        is the one matrix on the normal-form path whose conditioning is the point rather than an
+        afterthought.
+
+        Real only, and asserted rather than assumed: the border rows and L are real at a real
+        branch point, and the backend's contract is real throughout. The complex solves on this
+        path go through :py:meth:`la_solve`.
+        """
+        A=A.tocsr()
+        if numpy.iscomplexobj(A.data) or numpy.iscomplexobj(b):
+            raise RuntimeError("the bordered normal-form solve was handed a complex system; it is "
+                               "real by construction at a real branch point, and the backend's "
+                               "contract is real-valued (see la_solve for the complex route)")
+        from .distributed_la import RowLayout, get_la_backend
+        la=get_la_backend(self.problem)
+        layout=RowLayout.serial(A.shape[0])
+        return numpy.asarray(la.solve(la.matrix(A,layout,A.shape[0]),
+                                      la.vector(numpy.ascontiguousarray(numpy.real(b)),layout)).local)
 
       def bordered_la_solve(self,L,rhs,zeta,zeta_star,tol:float=1e-8):
         """Solve ``L psi = rhs`` for the zeta_star-orthogonal component, through a BORDERED system.
@@ -2610,7 +3076,7 @@ class NormalFormCalculator:
         A=scipy.sparse.bmat([[L,scipy.sparse.csr_matrix(zeta)],
                              [scipy.sparse.csr_matrix(zs),None]],format="csc")
         b=numpy.concatenate([rhs,[0.0]])
-        x=cast(NPAnyArray,scipy.sparse.linalg.spsolve(A,b)) #type:ignore
+        x=self._solve_bordered_real(A,b)
         if numpy.isnan(numpy.sum(x)): #type:ignore
             raise RuntimeError("The bordered solve of the normal form is singular. That needs "
                                "<zeta,zeta_star> != 0 AND a simple singularity of L; a second "
@@ -2747,129 +3213,129 @@ class NormalFormCalculator:
             zeta/=numpy.linalg.norm(zeta)
             czeta=numpy.conj(zeta)            
             self.problem.deactivate_bifurcation_tracking()
-            self.problem.timestepper.make_steady()
+            with self.problem.steady_time_steppers():
             
-            # Same move as get_normal_form1d: off the Python custom multi-assembly, which throws for
-            # any nproc > 1, and onto accessors that are MPI-safe in both regimes.
-            A,M=self.pencil()
-            L=A                                   # A = -J
+                # Same move as get_normal_form1d: off the Python custom multi-assembly, which throws for
+                # any nproc > 1, and onto accessors that are MPI-safe in both regimes.
+                A,M=self.pencil()
+                L=A                                   # A = -J
             
-            zeta_star,lambd_star=self.get_left_eigenvector(numpy.conj(lambd),pencil=(A,M))
-            zeta_star /= numpy.vdot(M@zeta,zeta_star )                        
+                zeta_star,lambd_star=self.get_left_eigenvector(numpy.conj(lambd),pencil=(A,M))
+                zeta_star /= numpy.vdot(M@zeta,zeta_star )                        
                         
             
-            # Hzeta stood for the MATRIX (dJdU(Re zeta) + i*dJdU(Im zeta))/2, and only ever appeared
-            # as a product against a vector. Written out, that product is half the bilinear Hessian
-            # contraction, which is what Hpair gives -- so the factor of one half the TODO below is
-            # about is now in plain sight rather than folded into a matrix.
-            Hzeta_dot=lambda x: 0.5*self.Hpair(zeta,x)
-            cHzeta_dot=lambda x: numpy.conj(0.5*self.Hpair(zeta,numpy.conj(x)))
-            R01=-numpy.array(self.problem.get_parameter_derivative(param))
-            u=numpy.array(self.problem.get_current_dofs()[0])
-            psi001=self.la_solve(L,-R01) # TODO: This must be checked
-            av=-self.dJdp_dot(param,zeta)
-            av = av + 2 * Hzeta_dot(psi001) # TODO: This must be checked
-            a = numpy.vdot(av, zeta_star)
+                # Hzeta stood for the MATRIX (dJdU(Re zeta) + i*dJdU(Im zeta))/2, and only ever appeared
+                # as a product against a vector. Written out, that product is half the bilinear Hessian
+                # contraction, which is what Hpair gives -- so the factor of one half the TODO below is
+                # about is now in plain sight rather than folded into a matrix.
+                Hzeta_dot=lambda x: 0.5*self.Hpair(zeta,x)
+                cHzeta_dot=lambda x: numpy.conj(0.5*self.Hpair(zeta,numpy.conj(x)))
+                R01=-numpy.array(self.problem.get_parameter_derivative(param))
+                u=numpy.array(self.problem.get_current_dofs()[0])
+                psi001=self.la_solve(L,-R01) # TODO: This must be checked
+                av=-self.dJdp_dot(param,zeta)
+                av = av + 2 * Hzeta_dot(psi001) # TODO: This must be checked
+                a = numpy.vdot(av, zeta_star)
             
             
-            R20 = Hzeta_dot(zeta)
-            psi200 = self.la_solve((2j*omega*M-L), R20)
-            R20 =  Hzeta_dot(czeta)
-            psi110 = self.la_solve(L, -R20)        
+                R20 = Hzeta_dot(zeta)
+                psi200 = self.la_solve((2j*omega*M-L), R20)
+                R20 =  Hzeta_dot(czeta)
+                psi110 = self.la_solve(L, -R20)        
             
-            # Third order term is a mess
-            def R3(dx1,dx2,dx3):
-                # d/dt H(dx3,dx2) along dx1, by a central difference with the same relative step the
-                # real path uses. The old absolute 1e-8 was two decades below the eps_mach^(1/3)
-                # optimum AND unscaled -- see _fd_directional_step.
-                step=_fd_directional_step(u,dx1,self.fd_eps)
-                self.problem.set_current_dofs(u+step*dx1)
-                hp=self.Hpair(dx3,dx2)
-                self.problem.set_current_dofs(u-step*dx1)                
-                hm=self.Hpair(dx3,dx2)
-                self.problem.set_current_dofs(u)
-                return -(hp-hm)/(2*step)
+                # Third order term is a mess
+                def R3(dx1,dx2,dx3):
+                    # d/dt H(dx3,dx2) along dx1, by a central difference with the same relative step the
+                    # real path uses. The old absolute 1e-8 was two decades below the eps_mach^(1/3)
+                    # optimum AND unscaled -- see _fd_directional_step.
+                    step=_fd_directional_step(u,dx1,self.fd_eps)
+                    self.problem.set_current_dofs(u+step*dx1)
+                    hp=self.Hpair(dx3,dx2)
+                    self.problem.set_current_dofs(u-step*dx1)                
+                    hm=self.Hpair(dx3,dx2)
+                    self.problem.set_current_dofs(u)
+                    return -(hp-hm)/(2*step)
             
-            def third_order(R3,dx1, dx2, dx3): # x2=x1 assumed here
-                dx1r = numpy.real(dx1);  dx2r=numpy.real(dx2); dx3r = numpy.real(dx3)
-                dx1i = numpy.imag(dx1);  dx2i=numpy.imag(dx2); dx3i = numpy.imag(dx3)
-                #outr =  R3(dx1r, dx2r, dx3r) - R3(dx1r, dx2i, dx3i) -R3(dx1i, dx2r, dx3i) - R3(dx1i, dx2i, dx3r)
-                #outi =  R3(dx1r, dx2r, dx3i) + R3(dx1r, dx2i, dx3r) +R3(dx1i, dx2r, dx3r) - R3(dx1i, dx2i, dx3i)
+                def third_order(R3,dx1, dx2, dx3): # x2=x1 assumed here
+                    dx1r = numpy.real(dx1);  dx2r=numpy.real(dx2); dx3r = numpy.real(dx3)
+                    dx1i = numpy.imag(dx1);  dx2i=numpy.imag(dx2); dx3i = numpy.imag(dx3)
+                    #outr =  R3(dx1r, dx2r, dx3r) - R3(dx1r, dx2i, dx3i) -R3(dx1i, dx2r, dx3i) - R3(dx1i, dx2i, dx3r)
+                    #outi =  R3(dx1r, dx2r, dx3i) + R3(dx1r, dx2i, dx3r) +R3(dx1i, dx2r, dx3r) - R3(dx1i, dx2i, dx3i)
                 
-                outr =  R3(dx1r, dx2r, dx3r) - R3(dx1r, dx2i, dx3i) - R3(dx1i, dx2r, dx3i) - R3(dx1i, dx2i, dx3r)
-                outi =  R3(dx1r, dx2r, dx3i) + R3(dx1r, dx2i, dx3r) +R3(dx1i, dx2r, dx3r) - R3(dx1i, dx2i, dx3i)
-                return (outr+1j*outi)/12
+                    outr =  R3(dx1r, dx2r, dx3r) - R3(dx1r, dx2i, dx3i) - R3(dx1i, dx2r, dx3i) - R3(dx1i, dx2i, dx3r)
+                    outi =  R3(dx1r, dx2r, dx3i) + R3(dx1r, dx2i, dx3r) +R3(dx1i, dx2r, dx3r) - R3(dx1i, dx2i, dx3i)
+                    return (outr+1j*outi)/12
 
             
             
-            # OPEN, with numbers rather than a bare TODO. Cross-checked against
-            # get_hopf_lyapunov_coefficient, which is an independent implementation of the same
-            # coefficient in Kuznetsov's invariant normalisation, ga = Re(b)/omega0 (see
-            # dev_docs/hopf_normal_form.md section 1). Measured on tests/hopf_lyapunov_worker.py:
-            #
-            #   case                     quadratic terms   ga*omega0 / b
-            #   ODE normal form, m=1,2   exactly zero      2.000000
-            #   Brusselator, A=1.5       dominant          0.99984
-            #   Brusselator, A=1.0       Re() cancels      2.2918
-            #
-            # So it is NOT one constant, and the old TODO's guess ("the quadratic terms") is at odds
-            # with the first row, where they are identically zero and b is still exactly half. Do not
-            # "fix" it by a factor: that makes row 1 right and row 2 wrong.
-            #
-            # What is NOT broken is the prediction, and that is why nothing caught this. On the ODE
-            # case the exact amplitude equation is m*rdot = mu*r + sigma*r^3, so with a unit-norm
-            # eigenvector (r = sqrt(2)*|z|) the true coefficient is 2*sigma/m while b comes out as
-            # sigma/m -- and perturbation_predictor below divides by 2*Re(b) where the normal form
-            # says Re(b), so the two errors cancel and the predicted orbit radius is exactly
-            # sqrt(-dp/sigma). Changing either alone breaks it.
-            bv1=Hzeta_dot(psi110)
-            bv2=cHzeta_dot(psi200)
-            bv3=third_order(lambda d1,d2,d3:R3(d1,d2,d3), zeta,zeta,czeta)
-            bv =  bv1 +  2*bv2 + 3 * bv3
+                # OPEN, with numbers rather than a bare TODO. Cross-checked against
+                # get_hopf_lyapunov_coefficient, which is an independent implementation of the same
+                # coefficient in Kuznetsov's invariant normalisation, ga = Re(b)/omega0 (see
+                # dev_docs/hopf_normal_form.md section 1). Measured on tests/hopf_lyapunov_worker.py:
+                #
+                #   case                     quadratic terms   ga*omega0 / b
+                #   ODE normal form, m=1,2   exactly zero      2.000000
+                #   Brusselator, A=1.5       dominant          0.99984
+                #   Brusselator, A=1.0       Re() cancels      2.2918
+                #
+                # So it is NOT one constant, and the old TODO's guess ("the quadratic terms") is at odds
+                # with the first row, where they are identically zero and b is still exactly half. Do not
+                # "fix" it by a factor: that makes row 1 right and row 2 wrong.
+                #
+                # What is NOT broken is the prediction, and that is why nothing caught this. On the ODE
+                # case the exact amplitude equation is m*rdot = mu*r + sigma*r^3, so with a unit-norm
+                # eigenvector (r = sqrt(2)*|z|) the true coefficient is 2*sigma/m while b comes out as
+                # sigma/m -- and perturbation_predictor below divides by 2*Re(b) where the normal form
+                # says Re(b), so the two errors cancel and the predicted orbit radius is exactly
+                # sqrt(-dp/sigma). Changing either alone breaks it.
+                bv1=Hzeta_dot(psi110)
+                bv2=cHzeta_dot(psi200)
+                bv3=third_order(lambda d1,d2,d3:R3(d1,d2,d3), zeta,zeta,czeta)
+                bv =  bv1 +  2*bv2 + 3 * bv3
             
-            b = numpy.vdot(bv, zeta_star)            
+                b = numpy.vdot(bv, zeta_star)            
             
-            if omega>0:
-                a=numpy.conj(a)
-                b=numpy.conj(b)
-            else:
-                omega=-omega
-                a=a
-                b=b
-                zeta=numpy.conj(zeta)
+                if omega>0:
+                    a=numpy.conj(a)
+                    b=numpy.conj(b)
+                else:
+                    omega=-omega
+                    a=a
+                    b=b
+                    zeta=numpy.conj(zeta)
             
-            # Nontrivial solution: A*exp(I*omega_l*t) where
-            #   A**2*b + a*dp - I*omega + I*omega0=0
-            # A=sqrt(-real(a)*dp/real(b))
-            # omega_l=omega0+ imag(a)*dp - real(a)*imag(b)*dp/real(b) 
+                # Nontrivial solution: A*exp(I*omega_l*t) where
+                #   A**2*b + a*dp - I*omega + I*omega0=0
+                # A=sqrt(-real(a)*dp/real(b))
+                # omega_l=omega0+ imag(a)*dp - real(a)*imag(b)*dp/real(b) 
             
             
-            if verbose:
-                print("Hopf normal form: omega =",omega,", a =",a,", b =",b)
-            res:dict[str,Any]={}
-            res["type"]="hopf"
-            res["a"]=a
-            res["b"]=b
-            res["omega"]=omega
-            # The three contributions to b separately: the two quadratic-times-quadratic terms and
-            # the genuine cubic one. Kept because which of them carries the open factor above is the
-            # whole question, and a bare "b" cannot say. As three scalars rather than a tuple, so
-            # that the bifurcation GUI's _normal_form_to_state keeps them - it stores complex
-            # scalars and silently drops anything it has no rule for.
-            res["b_term_quad1"]=complex(numpy.vdot(bv1,zeta_star))
-            res["b_term_quad2"]=complex(numpy.vdot(bv2,zeta_star))
-            res["b_term_cubic"]=complex(numpy.vdot(bv3,zeta_star))
-            psign=1 if numpy.real(a)/numpy.real(b)<0 else -1
-            res["psign"]=psign
-            res["zeta"]=zeta
-            res["param_predictor"]=lambda dp : psign*abs(dp)
-            res["omega_predictor"]=lambda dp : omega+ numpy.imag(a)*dp - numpy.real(a)*numpy.imag(b)*dp/numpy.real(b) 
-            # The 2 in the denominator is not the textbook |z| = sqrt(-Re(a)*dp/Re(b)); it is the
-            # other half of the open factor recorded above, and it makes the predicted radius come
-            # out exactly right on the case where the exact orbit is known. See the block above
-            # before touching either.
-            res["perturbation_predictor"]=lambda dp,omegat: u+numpy.sqrt(numpy.abs(numpy.real(a)*dp/(2*numpy.real(b))))*numpy.real(zeta*numpy.exp(1j*omegat)+czeta*numpy.exp(-1j*omegat))
-            return res
+                if verbose:
+                    print("Hopf normal form: omega =",omega,", a =",a,", b =",b)
+                res:dict[str,Any]={}
+                res["type"]="hopf"
+                res["a"]=a
+                res["b"]=b
+                res["omega"]=omega
+                # The three contributions to b separately: the two quadratic-times-quadratic terms and
+                # the genuine cubic one. Kept because which of them carries the open factor above is the
+                # whole question, and a bare "b" cannot say. As three scalars rather than a tuple, so
+                # that the bifurcation GUI's _normal_form_to_state keeps them - it stores complex
+                # scalars and silently drops anything it has no rule for.
+                res["b_term_quad1"]=complex(numpy.vdot(bv1,zeta_star))
+                res["b_term_quad2"]=complex(numpy.vdot(bv2,zeta_star))
+                res["b_term_cubic"]=complex(numpy.vdot(bv3,zeta_star))
+                psign=1 if numpy.real(a)/numpy.real(b)<0 else -1
+                res["psign"]=psign
+                res["zeta"]=zeta
+                res["param_predictor"]=lambda dp : psign*abs(dp)
+                res["omega_predictor"]=lambda dp : omega+ numpy.imag(a)*dp - numpy.real(a)*numpy.imag(b)*dp/numpy.real(b) 
+                # The 2 in the denominator is not the textbook |z| = sqrt(-Re(a)*dp/Re(b)); it is the
+                # other half of the open factor recorded above, and it makes the predicted radius come
+                # out exactly right on the case where the exact orbit is known. See the block above
+                # before touching either.
+                res["perturbation_predictor"]=lambda dp,omegat: u+numpy.sqrt(numpy.abs(numpy.real(a)*dp/(2*numpy.real(b))))*numpy.real(zeta*numpy.exp(1j*omegat)+czeta*numpy.exp(-1j*omegat))
+                return res
             
             
             
@@ -2902,175 +3368,175 @@ class NormalFormCalculator:
             # TODO: Scale zeta reasonably
             zeta/=numpy.linalg.norm(zeta)
             self.problem.deactivate_bifurcation_tracking()
-            self.problem.timestepper.make_steady()
+            with self.problem.steady_time_steppers():
             
-            # One pencil, shared with the left eigensolve below and used as L. Everything the normal
-            # form needs used to come from the Python custom multi-assembly, which throws from
-            # Problem::sparse_assemble_row_or_column_compressed_base_problem the moment there is more
-            # than one rank -- with OR without --distribute. Each piece now comes from an accessor
-            # that is MPI-safe in both regimes, the same move deflation and
-            # get_hopf_lyapunov_coefficient made; see dev_docs/branch_switching.md.
-            A,_M=self.pencil()
-            L=A                                   # A = -J is exactly the L this wants
-            zeta_star,lambd_star=self.get_left_eigenvector(lambd,pencil=(A,_M))
-            zeta_star = _as_real_eigenvector(zeta_star,"The left eigenvector")
-            lambd_star = numpy.real(lambd_star)
-            if abs(numpy.dot(zeta, zeta_star)) < 1e-10:
-                  raise RuntimeError("The left and right eigenvectors are orthogonal, which should not be")
-            zeta_star /= numpy.dot(zeta, zeta_star)
-            R01=-numpy.array(self.problem.get_parameter_derivative(param))
-            a = numpy.dot(R01, zeta_star)
+                # One pencil, shared with the left eigensolve below and used as L. Everything the normal
+                # form needs used to come from the Python custom multi-assembly, which throws from
+                # Problem::sparse_assemble_row_or_column_compressed_base_problem the moment there is more
+                # than one rank -- with OR without --distribute. Each piece now comes from an accessor
+                # that is MPI-safe in both regimes, the same move deflation and
+                # get_hopf_lyapunov_coefficient made; see dev_docs/branch_switching.md.
+                A,_M=self.pencil()
+                L=A                                   # A = -J is exactly the L this wants
+                zeta_star,lambd_star=self.get_left_eigenvector(lambd,pencil=(A,_M))
+                zeta_star = _as_real_eigenvector(zeta_star,"The left eigenvector")
+                lambd_star = numpy.real(lambd_star)
+                if abs(numpy.dot(zeta, zeta_star)) < 1e-10:
+                      raise RuntimeError("The left and right eigenvectors are orthogonal, which should not be")
+                zeta_star /= numpy.dot(zeta, zeta_star)
+                R01=-numpy.array(self.problem.get_parameter_derivative(param))
+                a = numpy.dot(R01, zeta_star)
             
-            E = lambda x: x - numpy.dot(x, zeta_star) *zeta
-            ER01=E(R01)
-            # bordered_la_solve, not la_solve: L is EXACTLY singular here. The outer E() is kept - it
-            # is now a no-op to machine precision, which is exactly the assertion.
-            psi01=E(self.bordered_la_solve(L,ER01,zeta,zeta_star))
-            # dJdp_dot BEFORE anything moves the dofs; it restores them itself, but the base state is
-            # what it has to difference around.
-            R11=-self.dJdp_dot(param,zeta)
+                E = lambda x: x - numpy.dot(x, zeta_star) *zeta
+                ER01=E(R01)
+                # bordered_la_solve, not la_solve: L is EXACTLY singular here. The outer E() is kept - it
+                # is now a no-op to machine precision, which is exactly the assertion.
+                psi01=E(self.bordered_la_solve(L,ER01,zeta,zeta_star))
+                # dJdp_dot BEFORE anything moves the dofs; it restores them itself, but the base state is
+                # what it has to difference around.
+                R11=-self.dJdp_dot(param,zeta)
             
             
-            b1 = numpy.dot(R11 + self.Hpair(zeta,psi01), zeta_star)
+                b1 = numpy.dot(R11 + self.Hpair(zeta,psi01), zeta_star)
             
-            b2v = -self.Hraw(zeta)                # H(zeta,zeta) needs no polarisation
-            b2 = numpy.dot(b2v, zeta_star)
+                b2v = -self.Hraw(zeta)                # H(zeta,zeta) needs no polarisation
+                b2 = numpy.dot(b2v, zeta_star)
             
-            wst = E(self.bordered_la_solve(L, E(b2v), zeta, zeta_star)) # Golub. Schaeffer Vol 1 page 33, eq 3.22    
-            b3v = self.d3f(zeta) + 3 * self.Hpair(zeta,wst)
-            b3 = numpy.dot(b3v, zeta_star)    
-            # "Is a zero?" is the fold/branch-point question, but a itself carries no scale: zeta_star is
-            # normalised by 1/<zeta,zeta_star>, so a mode whose left and right null vectors overlap
-            # poorly - which is exactly what happens when a second eigenvalue sits close by - inflates a
-            # by that factor alone. An absolute threshold then reads a branch point as a fold. What does
-            # not move is the ANGLE between R01=-dR/dp and the left null vector: a=0 means dR/dp lies in
-            # the range of J, i.e. the parameter cannot move the solution off the branch, and the cosine
-            # says that scale-free. Measured: a genuine fold gives O(1) here, a branch point 1e-5 or less.
-            a_rel_raw=abs(a)/max(numpy.linalg.norm(R01)*numpy.linalg.norm(zeta_star),1e-300)
-            a_rel=a_rel_raw
-            # ... but a cosine needs two directions, and R01 can have none. At the transcritical of
-            # R = p*x - x^2 the derivative IS the solution component, dR/dp = x, which is zero at the
-            # bifurcation - so R01 is zero up to whatever Newton left behind, and the "cosine" becomes
-            # round-off divided by round-off. Measured on the macOS wheel jobs of 29th August 2026:
-            # |a| = 1.4e-17 with |R01| of the same size gave a_rel = 1.0 exactly, the strongest
-            # possible FOLD signature for a textbook branch point, and branch switching then refused
-            # with "a fold has only one branch through it". Linux passed the same test only because
-            # its Newton landed on x = 0.0 exactly, making a exactly 0.0 - luck, not robustness.
-            #
-            # The guard compares a against the OTHER coefficients of the same normal form rather than
-            # against a matrix norm or an absolute floor: b1, b2 and b3 are projections onto the same
-            # zeta_star, so its arbitrary normalisation cancels here just as it does in the cosine,
-            # and they carry the scale that R01 alone cannot supply. A genuine fold has a of the same
-            # order as b1 (both are O(1) on the Bratu fold this was checked against), so ten decades
-            # below the largest of them is not a fold that happens to be weak - it is a zero that
-            # round-off failed to deliver exactly. tol_fold's own calibration is left untouched: this
-            # only ever turns a fold verdict into a branch point, never the other way round.
-            a_scale=max(abs(b1),abs(b2),abs(b3))
-            if numpy.linalg.norm(R01)==0.0:
-                # The exact case is a certificate rather than a threshold, as with norm_b2v below:
-                # dR/dp = 0 lies in the range of J trivially, which IS the branch-point condition.
-                a_rel=0.0
-                print("dR/dp is exactly zero, so the parameter cannot move the solution off the "
-                      "branch at all - a branch point, not a fold")
-            elif a_scale>0.0 and abs(a)<=1e-10*a_scale:
-                a_rel=0.0
-                print("a =",a,"is",abs(a)/a_scale,"of the largest normal-form coefficient, i.e. zero "
-                      "to round-off - a branch point. (The raw cosine against dR/dp was",a_rel_raw,
-                      ", which is meaningless when dR/dp itself is zero.)")
-            # How well zeta and zeta_star actually annihilate THIS L, and how well the bordered
-            # solves solved. Reported rather than merely trusted because everything below is a
-            # projection onto zeta_star, and the one way this can go quietly wrong is a zeta from
-            # one assembly against an L from another - which is precisely what the MPI route makes
-            # possible, since the two now come from separate calls.
-            Lnorm=max(float(scipy.sparse.linalg.norm(L)),1e-300)
-            diag={"L_zeta":float(numpy.linalg.norm(L@zeta))/Lnorm,
-                  "LT_zeta_star":float(numpy.linalg.norm(L.transpose()@zeta_star))/Lnorm,
-                  "psi01_residual":float(numpy.linalg.norm(L@psi01-ER01))/max(float(numpy.linalg.norm(ER01)),1e-300),
-                  "psi01_orth":abs(float(numpy.dot(psi01,zeta_star))),
-                  "norm_b2v":float(numpy.linalg.norm(b2v))}
-            # "Is b2 zero?" is the pitchfork/transcritical question, and it has exactly the scale
-            # problem a had - only worse, because the old test compared b2 against b3 DIRECTLY
-            # (100*|b2/2| < |b3/6|) and those two carry different powers of zeta. zeta is normalised
-            # to unit EUCLIDEAN length, so its entries are of order 1/sqrt(N) and the reductions give
-            # b1 ~ N^-1, b2 ~ N^-3/2, b3 ~ N^-2 -- i.e. the tested ratio |b2/b3| grows like sqrt(N)
-            # and the fixed factor 1/300 means something different on every mesh, always pushing the
-            # verdict toward transcritical. Measured on u_t = laplace(u) + lam*u - u^2 at N=8 and
-            # N=16 (225 and 961 dofs): |b2/b3| went 1467 -> 3277, a factor 2.23 against a predicted
-            # sqrt(4.27) = 2.07, while b2_rel below moved by less than a percent. Same root cause as
-            # the "unit" eigenvector scaling in dev_docs/mpi_augmented_systems.md section 6.
-            #
-            # What does not move is the ANGLE: b2 = <b2v, zeta_star> is zero for a pitchfork because
-            # the quadratic term has no component along the left null vector, and the cosine says
-            # that free of both the mesh and the arbitrary scaling of zeta (numerator and
-            # denominator carry the same power of it).
-            b2_rel=abs(b2)/max(numpy.linalg.norm(b2v)*numpy.linalg.norm(zeta_star),1e-300)
-            diag["b2_rel"]=b2_rel
-            res={"a":a,"b1":b1,"b2":b2,"b3":b3,"a_rel":a_rel,"a_rel_raw":a_rel_raw}
-            res.update(diag)
-            print("a=",a," (relative to |dR/dp| and the left null vector:",a_rel,")")
-            print("b1=",b1)
-            print("b2=",b2," (relative to |H(zeta,zeta)| and the left null vector:",b2_rel,")")
-            print("b3=",b3)
-            if assume not in (None,"fold","branch_point","pitchfork","transcritical"):
-                raise ValueError("assume must be None, 'fold', 'branch_point', 'pitchfork' or "
-                                 "'transcritical', got "+repr(assume))
-            is_fold=(a_rel>=tol_fold) if assume is None else (assume=="fold")
-            if assume in ("pitchfork","transcritical"):
-                # These say which KIND of branch point, not that it is one.
-                is_fold=False
-            if assume is not None:
-                print("Classified as a "+("fold" if is_fold else "branch point")+" on request, not from a")
-            elif tol_fold/10<a_rel<tol_fold*10:
-                # Within a decade of the threshold either way. Measured, the two cases sit three decades
-                # apart (a Bratu fold gives 0.94, a branch point 3e-5), so anything this close is worth
-                # saying out loud rather than deciding silently.
-                print("WARNING: this is only",a_rel,"against a threshold of",tol_fold,
-                      "- the fold/branch-point verdict is not clear-cut here. Pass assume='fold' or "
-                      "assume='branch_point' if you know which it is.")
-            if not is_fold:
+                wst = E(self.bordered_la_solve(L, E(b2v), zeta, zeta_star)) # Golub. Schaeffer Vol 1 page 33, eq 3.22    
+                b3v = self.d3f(zeta) + 3 * self.Hpair(zeta,wst)
+                b3 = numpy.dot(b3v, zeta_star)    
+                # "Is a zero?" is the fold/branch-point question, but a itself carries no scale: zeta_star is
+                # normalised by 1/<zeta,zeta_star>, so a mode whose left and right null vectors overlap
+                # poorly - which is exactly what happens when a second eigenvalue sits close by - inflates a
+                # by that factor alone. An absolute threshold then reads a branch point as a fold. What does
+                # not move is the ANGLE between R01=-dR/dp and the left null vector: a=0 means dR/dp lies in
+                # the range of J, i.e. the parameter cannot move the solution off the branch, and the cosine
+                # says that scale-free. Measured: a genuine fold gives O(1) here, a branch point 1e-5 or less.
+                a_rel_raw=abs(a)/max(numpy.linalg.norm(R01)*numpy.linalg.norm(zeta_star),1e-300)
+                a_rel=a_rel_raw
+                # ... but a cosine needs two directions, and R01 can have none. At the transcritical of
+                # R = p*x - x^2 the derivative IS the solution component, dR/dp = x, which is zero at the
+                # bifurcation - so R01 is zero up to whatever Newton left behind, and the "cosine" becomes
+                # round-off divided by round-off. Measured on the macOS wheel jobs of 29th August 2026:
+                # |a| = 1.4e-17 with |R01| of the same size gave a_rel = 1.0 exactly, the strongest
+                # possible FOLD signature for a textbook branch point, and branch switching then refused
+                # with "a fold has only one branch through it". Linux passed the same test only because
+                # its Newton landed on x = 0.0 exactly, making a exactly 0.0 - luck, not robustness.
+                #
+                # The guard compares a against the OTHER coefficients of the same normal form rather than
+                # against a matrix norm or an absolute floor: b1, b2 and b3 are projections onto the same
+                # zeta_star, so its arbitrary normalisation cancels here just as it does in the cosine,
+                # and they carry the scale that R01 alone cannot supply. A genuine fold has a of the same
+                # order as b1 (both are O(1) on the Bratu fold this was checked against), so ten decades
+                # below the largest of them is not a fold that happens to be weak - it is a zero that
+                # round-off failed to deliver exactly. tol_fold's own calibration is left untouched: this
+                # only ever turns a fold verdict into a branch point, never the other way round.
+                a_scale=max(abs(b1),abs(b2),abs(b3))
+                if numpy.linalg.norm(R01)==0.0:
+                    # The exact case is a certificate rather than a threshold, as with norm_b2v below:
+                    # dR/dp = 0 lies in the range of J trivially, which IS the branch-point condition.
+                    a_rel=0.0
+                    print("dR/dp is exactly zero, so the parameter cannot move the solution off the "
+                          "branch at all - a branch point, not a fold")
+                elif a_scale>0.0 and abs(a)<=1e-10*a_scale:
+                    a_rel=0.0
+                    print("a =",a,"is",abs(a)/a_scale,"of the largest normal-form coefficient, i.e. zero "
+                          "to round-off - a branch point. (The raw cosine against dR/dp was",a_rel_raw,
+                          ", which is meaningless when dR/dp itself is zero.)")
+                # How well zeta and zeta_star actually annihilate THIS L, and how well the bordered
+                # solves solved. Reported rather than merely trusted because everything below is a
+                # projection onto zeta_star, and the one way this can go quietly wrong is a zeta from
+                # one assembly against an L from another - which is precisely what the MPI route makes
+                # possible, since the two now come from separate calls.
+                Lnorm=max(float(scipy.sparse.linalg.norm(L)),1e-300)
+                diag={"L_zeta":float(numpy.linalg.norm(L@zeta))/Lnorm,
+                      "LT_zeta_star":float(numpy.linalg.norm(L.transpose()@zeta_star))/Lnorm,
+                      "psi01_residual":float(numpy.linalg.norm(L@psi01-ER01))/max(float(numpy.linalg.norm(ER01)),1e-300),
+                      "psi01_orth":abs(float(numpy.dot(psi01,zeta_star))),
+                      "norm_b2v":float(numpy.linalg.norm(b2v))}
+                # "Is b2 zero?" is the pitchfork/transcritical question, and it has exactly the scale
+                # problem a had - only worse, because the old test compared b2 against b3 DIRECTLY
+                # (100*|b2/2| < |b3/6|) and those two carry different powers of zeta. zeta is normalised
+                # to unit EUCLIDEAN length, so its entries are of order 1/sqrt(N) and the reductions give
+                # b1 ~ N^-1, b2 ~ N^-3/2, b3 ~ N^-2 -- i.e. the tested ratio |b2/b3| grows like sqrt(N)
+                # and the fixed factor 1/300 means something different on every mesh, always pushing the
+                # verdict toward transcritical. Measured on u_t = laplace(u) + lam*u - u^2 at N=8 and
+                # N=16 (225 and 961 dofs): |b2/b3| went 1467 -> 3277, a factor 2.23 against a predicted
+                # sqrt(4.27) = 2.07, while b2_rel below moved by less than a percent. Same root cause as
+                # the "unit" eigenvector scaling in dev_docs/mpi_augmented_systems.md section 6.
+                #
+                # What does not move is the ANGLE: b2 = <b2v, zeta_star> is zero for a pitchfork because
+                # the quadratic term has no component along the left null vector, and the cosine says
+                # that free of both the mesh and the arbitrary scaling of zeta (numerator and
+                # denominator carry the same power of it).
+                b2_rel=abs(b2)/max(numpy.linalg.norm(b2v)*numpy.linalg.norm(zeta_star),1e-300)
+                diag["b2_rel"]=b2_rel
+                res={"a":a,"b1":b1,"b2":b2,"b3":b3,"a_rel":a_rel,"a_rel_raw":a_rel_raw}
+                res.update(diag)
+                print("a=",a," (relative to |dR/dp| and the left null vector:",a_rel,")")
+                print("b1=",b1)
+                print("b2=",b2," (relative to |H(zeta,zeta)| and the left null vector:",b2_rel,")")
+                print("b3=",b3)
+                if assume not in (None,"fold","branch_point","pitchfork","transcritical"):
+                    raise ValueError("assume must be None, 'fold', 'branch_point', 'pitchfork' or "
+                                     "'transcritical', got "+repr(assume))
+                is_fold=(a_rel>=tol_fold) if assume is None else (assume=="fold")
                 if assume in ("pitchfork","transcritical"):
-                    is_pitchfork=(assume=="pitchfork")
-                    print("Classified as a "+assume+" on request, not from b2")
-                elif diag["norm_b2v"]==0.0:
-                    # Not a guarded division but an exact one: for an ODD nonlinearity the elemental
-                    # Hessian is 0.0 at every quadrature point, so b2v is the exact zero vector and
-                    # the cosine below would be 0/0. "The quadratic form vanishes identically" is a
-                    # stronger certificate than any threshold could be, so it is taken as one.
-                    is_pitchfork=True
-                    print("The Hessian contraction vanishes identically, so there is no quadratic "
-                          "term at all - a pitchfork")
+                    # These say which KIND of branch point, not that it is one.
+                    is_fold=False
+                if assume is not None:
+                    print("Classified as a "+("fold" if is_fold else "branch point")+" on request, not from a")
+                elif tol_fold/10<a_rel<tol_fold*10:
+                    # Within a decade of the threshold either way. Measured, the two cases sit three decades
+                    # apart (a Bratu fold gives 0.94, a branch point 3e-5), so anything this close is worth
+                    # saying out loud rather than deciding silently.
+                    print("WARNING: this is only",a_rel,"against a threshold of",tol_fold,
+                          "- the fold/branch-point verdict is not clear-cut here. Pass assume='fold' or "
+                          "assume='branch_point' if you know which it is.")
+                if not is_fold:
+                    if assume in ("pitchfork","transcritical"):
+                        is_pitchfork=(assume=="pitchfork")
+                        print("Classified as a "+assume+" on request, not from b2")
+                    elif diag["norm_b2v"]==0.0:
+                        # Not a guarded division but an exact one: for an ODD nonlinearity the elemental
+                        # Hessian is 0.0 at every quadrature point, so b2v is the exact zero vector and
+                        # the cosine below would be 0/0. "The quadratic form vanishes identically" is a
+                        # stronger certificate than any threshold could be, so it is taken as one.
+                        is_pitchfork=True
+                        print("The Hessian contraction vanishes identically, so there is no quadratic "
+                              "term at all - a pitchfork")
+                    else:
+                        is_pitchfork=(b2_rel<tol_pitchfork)
+                        if tol_pitchfork/10<b2_rel<tol_pitchfork*10:
+                            print("WARNING: this is only",b2_rel,"against a threshold of",tol_pitchfork,
+                                  "- the pitchfork/transcritical verdict is not clear-cut here. Pass "
+                                  "assume='pitchfork' or assume='transcritical' if you know which it is.")
+                    if is_pitchfork:
+                        print("Likely a pitchfork")
+                        psign=1 if b1*b3<0 else -1
+                        print("With sign",psign)
+                        res["type"]="pitchfork"
+                        res["psign"]=psign
+                    else:
+                        print("Likely transcritical")
+                        res["type"]="transcritical"
+                        res["psign"]="arbitrary" # Can be chosen arbitrarily
+                        if b2!=0.0 and b1*b3!=0.0:
+                            # NOT a classifier - it carries the parameter's units, and asymptotically
+                            # close to the bifurcation a quadratic term always beats a cubic one, so
+                            # "is it a pitchfork" is a symmetry question and not a size one. It IS the
+                            # number that says whether the quadratic term matters at the offset the
+                            # switch will actually take, which is what a caller wanting to override the
+                            # verdict needs to see.
+                            print("(at a parameter offset eps, the transcritical branch's amplitude is",
+                                  abs(2/b2),"* sqrt(",abs(b1*b3/6),"* eps ) times the pitchfork's)")
                 else:
-                    is_pitchfork=(b2_rel<tol_pitchfork)
-                    if tol_pitchfork/10<b2_rel<tol_pitchfork*10:
-                        print("WARNING: this is only",b2_rel,"against a threshold of",tol_pitchfork,
-                              "- the pitchfork/transcritical verdict is not clear-cut here. Pass "
-                              "assume='pitchfork' or assume='transcritical' if you know which it is.")
-                if is_pitchfork:
-                    print("Likely a pitchfork")
-                    psign=1 if b1*b3<0 else -1
-                    print("With sign",psign)
-                    res["type"]="pitchfork"
-                    res["psign"]=psign
-                else:
-                    print("Likely transcritical")
-                    res["type"]="transcritical"
-                    res["psign"]="arbitrary" # Can be chosen arbitrarily
-                    if b2!=0.0 and b1*b3!=0.0:
-                        # NOT a classifier - it carries the parameter's units, and asymptotically
-                        # close to the bifurcation a quadratic term always beats a cubic one, so
-                        # "is it a pitchfork" is a symmetry question and not a size one. It IS the
-                        # number that says whether the quadratic term matters at the offset the
-                        # switch will actually take, which is what a caller wanting to override the
-                        # verdict needs to see.
-                        print("(at a parameter offset eps, the transcritical branch's amplitude is",
-                              abs(2/b2),"* sqrt(",abs(b1*b3/6),"* eps ) times the pitchfork's)")
-            else:
-                print("Likely fold")
-                res["type"]="fold"
-                res["psign"]=0 # Parameter may not change
-            res["zeta"]=zeta
-            attach_normal_form_predictors(res)
-            return res
+                    print("Likely fold")
+                    res["type"]="fold"
+                    res["psign"]=0 # Parameter may not change
+                res["zeta"]=zeta
+                attach_normal_form_predictors(res)
+                return res
 
 
 def attach_normal_form_predictors(nf:dict[str,Any])->dict[str,Any]:

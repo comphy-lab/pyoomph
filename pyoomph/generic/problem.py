@@ -1,8 +1,8 @@
 from __future__ import annotations
 #  @file
-#  @author Christian Diddens <c.diddens@utwente.nl>
-#  @author Duarte Rocha <d.rocha@utwente.nl>
-#  @author Maxim de Wildt <m.dewildt@utwente.nl>
+#  @author Christian Diddens
+#  @author Duarte Rocha
+#  @author Maxim de Wildt
 #
 #  @section LICENSE
 #
@@ -1068,6 +1068,8 @@ class Problem(_pyoomph.Problem):
         self._log_start_time=None
         #: Guards against writing the elapsed-time log footer twice (release() vs. the atexit fallback)
         self._log_footer_written=False
+        #: Same, for the $PYOOMPH_VALIDATION_DUMP fingerprint (see _write_validation_dump)
+        self._validation_dump_written=False
         #: Checks whether the elements in the meshes are nicely oriented (facing) so that refinement works as it should. Can be only done once initially or at each refinement step
         self.check_mesh_integrity:bool | Literal["initially"]="initially"
 
@@ -1177,6 +1179,12 @@ class Problem(_pyoomph.Problem):
         self._normal_mode_param_k=None
         self._azimuthal_stability=_AzimuthalStabilityInfo()
         self._bifurcation_eigenvector_scaling:Literal["unit","auto"]="unit" # last choice passed to activate_bifurcation_tracking, so an adaption can restore it
+        #: Put the adaptation's interpolated continuation tangent back after the tracker is
+        #: reinstalled, instead of letting the next arclength step start without a tangent predictor.
+        #: ON: measured, it improves the first post-adaptation Newton step by 2.7x-5.4x at no cost
+        #: -- see _restore_carried_arclength_tangent and dev_docs/mpi_augmented_systems.md section 14.
+        #: Set False to get the old behaviour back for a comparison.
+        self._carry_arclength_tangent_across_tracked_adapt:bool=True
         self._bifurcation_reactivation_after_adaptation=None
         self._cartesian_normal_mode_stability=_CartesianNormalModeStabilityInfo()
         self._bifurcation_tracking_parameter_name:str | None=None
@@ -1642,6 +1650,10 @@ class Problem(_pyoomph.Problem):
         if self._released:
             return
         self._released=True
+        # Before anything is torn down: the fingerprint is read off the dof vector, and the loop
+        # below drops the meshes it lives in. _write_log_footer(), at the other end of release(),
+        # is far too late for it.
+        self._write_validation_dump()
         self._shutdown_dedicated_plotter()
         for m in self._meshdict.values():
             if not isinstance(m,ODEStorageMesh):
@@ -1704,6 +1716,13 @@ class Problem(_pyoomph.Problem):
         # Break it explicitly instead of relying on cyclic gc, same rationale as above.
         self._residual_mapping_functions = []
         self.invalidate_cached_mesh_data()
+        # Drop any pending "reactivate the tracker after the adaptation" request BEFORE
+        # invalidate_eigendata(), which would otherwise honour it: installing a C++ bifurcation
+        # handler on a Problem that is being torn down. On a run where the adaptation's own solve had
+        # failed, that reactivation raised a SECOND exception from inside __exit__ -- the
+        # warn_about_unused_global_parameters check, on a problem whose parameters were no longer
+        # reachable -- which masked the real failure and was followed by a SEGV.
+        self._bifurcation_reactivation_after_adaptation=None
         self.invalidate_eigendata()
         self.flush_sub_meshes()
         # Stamp the end/elapsed time into the log file before closing it.
@@ -2927,7 +2946,27 @@ class Problem(_pyoomph.Problem):
                 self.set_current_pinned_values(0*pinned_values,True,5)
                 self.set_current_pinned_values(pinned_values,True,6)
                 if len(dof_deriv)>len(_actual_dofs):
-                    # Strip the bifurcation tracker part... There is nothing you can do here
+                    # DEAD on every path measured, and the comment it used to carry ("Strip the
+                    # bifurcation tracker part... There is nothing you can do here") named the wrong
+                    # mechanism. Both vectors are read from the SAME dof vector, so they are the same
+                    # length whichever one it is: a tracker installed here has already been
+                    # deactivated at the top of this method, so both are base-length, and without one
+                    # both are base-length anyway. Measured on a tracked Bratu fold locus:
+                    # len(dof_deriv) == len(_actual_dofs) == 79, never longer. Kept as a guard rather
+                    # than removed, because being wrong about it costs a slice and not a crash.
+                    #
+                    # What DOES discard the tangent across a tracked adaptation is
+                    # activate_bifurcation_tracking's own reset_arc_length_parameters(), two
+                    # statements into it, when the reactivation at the end of this method runs. The
+                    # carry itself works: the tangent arrives interpolated onto the new mesh with the
+                    # arclength invariant at 2.2e-16, and is then reset to length 0.
+                    #
+                    # That loss is repaired: _restore_carried_arclength_tangent puts the carried
+                    # tangent back after the reactivation, zero-padding the tracker block because
+                    # d(eigenvector)/ds is not among the things stashed here. Measured, it improves
+                    # the first post-adaptation Newton step by 2.7x-5.4x at no cost -- the recompute
+                    # it replaces does not happen in time to serve as a predictor. See
+                    # dev_docs/mpi_augmented_systems.md section 14.
                     dof_deriv=dof_deriv[:len(_actual_dofs)]
                     dof_current=dof_current[:len(_actual_dofs)]                    
                 self.set_history_dofs(5,dof_deriv)
@@ -3066,6 +3105,23 @@ class Problem(_pyoomph.Problem):
         if messed_around_in_history:
             self.assign_initial_values_impulsive() # We messed around. So me must reassign the initial values
         self._adapt_eigenindex=None
+        # Reinstall the tracker HERE, which is what the comment at the top of this method always said
+        # ("we will reactivate it at the end of the function if it was active at the beginning") and
+        # what the code did not do: it left the reactivation to actions_after_newton_solve.
+        #
+        # oomph calls that only after a Newton solve has CONVERGED, and the Newton solve that follows
+        # an adaptation inside steady_newton_solve(max_adapt) is the one sitting on the bifurcation
+        # with no tracker installed -- i.e. a plain solve at a singular Jacobian. Measured on a Bratu
+        # fold: it converges linearly at exactly the 1/4 residual ratio Newton gives at a quadratic
+        # fold (0.0345, 0.00749, 0.00184, ... ) and dies on the 10-iteration cap, so the reactivation
+        # that was waiting behind it never ran. A bare adapt() was worse: nothing called
+        # actions_after_newton_solve at all, and the next solve() cleared the pending request, which
+        # dropped the tracker silently.
+        #
+        # After assign_initial_values_impulsive(), because installing a tracker makes the dof vector
+        # the augmented one and that call writes the base vector.
+        if self._bifurcation_reactivation_after_adaptation is not None:
+            self._reactivate_bifurcation_tracking_after_adaption()
         return nref,nuref
 
     def _desired_ndof_meshes(self) -> list[tuple[str,"AnySpatialMesh"]]:
@@ -3281,6 +3337,29 @@ class Problem(_pyoomph.Problem):
         self._require_no_distributed_periodic_refinement("Mesh adaptation",nref+nunref)
         return nref,nunref
 
+    def _agreed_adapt_counts(self,nref:int,nunref:int)->"tuple[int,int]":
+        """``(nref, nunref)`` summed over the ranks, i.e. what the whole mesh did.
+
+        :py:meth:`_adapt` reports what THIS rank's partition refined and unrefined. A rank whose share
+        is already at the level the error estimator asks for reports ``(0, 0)`` while the others report
+        work - and every caller turns ``(0, 0)`` into "stop now". What is then skipped is collective:
+        another round of the adaptation itself, a renumbering, or (in
+        :py:meth:`refine_eigenfunction`) the whole re-solve and re-eigensolve. So a rank-local count
+        does not make one rank adapt a little less, it DEADLOCKS the others.
+
+        That is what hung both rising_bubble tutorials under --distribute. Traced by labelling every
+        collective in the solve path and diffing the per-rank sequences: all four ranks agreed for 538
+        events and then one went to its MeshFileOutput while the other three entered
+        actions_before_stationary_solve - the `self.solve()` of refine_eigenfunction, which the fourth
+        had returned past on `nref==0 and nunref==0`. The stacks alone pointed at vendored oomph-lib's
+        synchronise_eqn_numbers, which is only where the three ranks that were still together ended up
+        waiting. See dev_docs/distributed_tutorial_failures.md.
+        """
+        if get_mpi_nproc()<=1:
+            return nref,nunref
+        from .mpi import get_mpi_sum
+        return int(get_mpi_sum(int(nref))),int(get_mpi_sum(int(nunref)))
+
     def _compile_meshes(self):
         # Only now does every domain's codegen know its coordinate space (it is set while the fields are
         # defined), which is what the junction check compares.
@@ -3403,6 +3482,41 @@ class Problem(_pyoomph.Problem):
             #eqs.get_current_code_generator().set_remove_underived_modes(self._cartesian_normal_mode_stability.real_contribution_name,set([1]))
             #eqs.get_current_code_generator().set_remove_underived_modes(self._cartesian_normal_mode_stability.imag_contribution_name,set([1]))
 
+    def _require_mpi_capable_assembler(self,assm:"CustomAssemblyBase")->None:
+        """Refuse a custom assembler that is not written against a row layout, under mpirun.
+
+        Replaces a blanket nproc>1 refusal with a per-assembler one. Three reasons it is a question
+        asked of the assembler rather than of the pipeline: the handlers are being ported one family
+        at a time, so an all-or-nothing flip would be wrong for most of that time; a user's own
+        CustomAssemblyBase subclass -- the whole point of that class -- cannot have been ported and
+        must still be refused by name; and FixedMeshMaxQuadraticNonlinearAssembly sits behind the
+        same door with its own global algebra.
+
+        The default is False (CustomAssemblyBase.supports_mpi), so anything not explicitly ported is
+        refused, which is the safe direction: a handler given row blocks it treats as global vectors
+        does not fail, it gives a wrong answer.
+        """
+        from .mpi import get_mpi_nproc
+        if get_mpi_nproc()<=1:
+            return
+        if getattr(assm,"supports_mpi",None) is not None and assm.supports_mpi():
+            if self.is_distributed() and not assm.supports_distributed():
+                raise RuntimeError(
+                    "The custom assembler ("+type(assm).__name__+") works under mpirun but not yet "
+                    "with --distribute. Its algebra goes through the row-distributed backend and the "
+                    "augmented system it builds has been checked against the serial one, but a Newton "
+                    "solve on a PARTITIONED mesh does not yet converge: the assembled system matches "
+                    "serial in every permutation invariant while the solve converges only linearly, so "
+                    "the remaining fault is downstream of the assembly. Run it under plain mpirun "
+                    "(without --distribute), or serially.")
+            return
+        raise RuntimeError("The custom assembler ("+type(assm).__name__+") does not support MPI: its "
+                           "algebra is written on global vectors, so under mpirun it would be handed "
+                           "row blocks and silently treat them as whole vectors. Run it without "
+                           "mpirun, or port it to the row-distributed backend "
+                           "(pyoomph/generic/distributed_la.py) and have it return True from "
+                           "supports_mpi(); see dev_docs/mpi_augmented_systems.md Part II.")
+
     def _require_single_rank(self,what:str)->None:
         """Stop with a clear message if ``what`` is being attempted on more than one MPI process.
 
@@ -3422,11 +3536,7 @@ class Problem(_pyoomph.Problem):
 
     def set_custom_assembler(self,assm:"CustomAssemblyBase | None") -> None:
         if assm is not None:
-            # Stage 0 of dev_docs/mpi_augmented_systems.md section 10, finally possible: the normal
-            # form left this pipeline the way deflation did, so the only things still on it are the
-            # CustomBifurcationTracker family and DeflationAssemblyHandler, none of which has ever
-            # worked under MPI.
-            self._require_single_rank("The custom assembler ("+type(assm).__name__+")")
+            self._require_mpi_capable_assembler(assm)
         if self._custom_assembler:
             self._custom_assembler.finalize()
             
@@ -3496,15 +3606,38 @@ class Problem(_pyoomph.Problem):
         return self._deflation_operator.residual_scale()
     
 
+    def _unwrap_custom_residuals(self,info:_pyoomph.CustomResJacInfo,res:Any)->"NPFloatArray":
+        """Accept either a plain global array or a DistVector, and declare the block for the latter.
+
+        A handler that works on row layouts returns a DistVector. Its rows are declared to the C++
+        side ONLY when the layout is actually distributed: under a replicated mpirun the handler
+        builds the whole global system (the augmented dof layout is non-distributed there), the
+        solver asks for a uniform block of it, and the handoff slices -- declaring "all of it" would
+        be refused, correctly, as not the block the solver wanted.
+        """
+        from .distributed_la import DistVector
+        if isinstance(res,DistVector):
+            if res.layout.distributed:
+                info.set_row_distribution(res.layout.first_row,res.layout.nrow_local,res.layout.n)
+            arr=res.local
+        else:
+            arr=res
+        arr=numpy.ascontiguousarray(numpy.asarray(arr,dtype=numpy.float64))
+        return arr
+
     def get_custom_residuals_jacobian(self, info:_pyoomph.CustomResJacInfo) -> None:
         if self._custom_assembler is None:
             raise RuntimeError("If you set use_custom_residual_jacobian=True, you must specify a custom assembler or override get_custom_residuals_jacobian yourself")
+        from .distributed_la import DistMatrix
         if info.require_jacobian():
             if info.get_parameter_name()!="":
                 raise RuntimeError("Cannot derive custom Jacobian with respect to a parameter yet")
             res,J=self._custom_assembler.get_residuals_and_jacobian(True)
-            assert res.dtype==numpy.float64, "Expected float residuals, but got "+str(res.dtype) #type:ignore
-            info.set_custom_residuals(res)
+            # The row distribution is declared from the RESIDUAL, before the Jacobian is unpacked, so
+            # that both describe the same block (the C++ side validates them against the same one).
+            info.set_custom_residuals(self._unwrap_custom_residuals(info,res))
+            if isinstance(J,DistMatrix):
+                J=J.local
             assert J.indptr.dtype==numpy.int32 and J.indices.dtype==numpy.int32 and J.data.dtype==numpy.float64 #type:ignore
             info.set_custom_jacobian(J.data,J.indices,J.indptr) #type:ignore
         else:
@@ -3512,8 +3645,7 @@ class Problem(_pyoomph.Problem):
             if paramname=="":
                 paramname=None
             res=self._custom_assembler.get_residuals_and_jacobian(False,paramname)
-            assert res.dtype==numpy.float64 #type:ignore
-            info.set_custom_residuals(res)
+            info.set_custom_residuals(self._unwrap_custom_residuals(info,res))
 
     @overload
     def set_c_compiler(self,compiler_or_name:Literal["tcc"])->_pyoomph.CCompiler: ...
@@ -3638,7 +3770,7 @@ class Problem(_pyoomph.Problem):
         # is shown, by name -- a second short flag added here has to be added there as well.
         self.cmdlineparser.add_argument('-P','--parameter', help="Override some problem parameters",nargs='+', type=str)
         self.cmdlineparser.add_argument("--runmode",help="Selects the runmode ([d]elete and run, [o]verride and run, [c]ontinue, [p]lot again",type=str)
-        self.cmdlineparser.add_argument("--recompile_on_continue",help="When using --runmode c, compilation and code writing is usually suppressed. You can recompile the code anyhow with this flag",action="store_true")
+        self.cmdlineparser.add_argument("--recompile_on_continue",help="With --runmode c or --runmode p, compilation and code writing are usually suppressed. You can recompile the code anyhow with this flag - necessary for a replot that changes a plotted LocalExpression or ProjectExpression, since those live in the generated code",action="store_true")
         self.cmdlineparser.add_argument("--verbose",help="Gives a lot of output",action='store_true')
         self.cmdlineparser.add_argument("--where",help="Which state file(s) to use. Only used in runmodes c and p: --runmode p replots every match, --runmode c resumes from the last one. Accepts the name of a .dump state file (also one outside the output directory), 'i=N' for the Nth state file sorted by name (negative counts from the end, so i=-1 is the last one and the default behaviour), 't=X' or 'time=X' for the last state at or before the dimensional time X (seconds, or an expression with units such as 2.5*milli*second), or a Python bool expression over the variables 'step' and 'time' (the latter again dimensional, in seconds), e.g. 'step==10'. A bare number is refused as ambiguous between i= and t=. Default 'True', i.e. every state.",type=str,default="True")
         self.cmdlineparser.add_argument("--largest_residuals",help="Debug the largest residuals",type=int,default=self._debug_largest_residual)
@@ -3735,8 +3867,14 @@ class Problem(_pyoomph.Problem):
                 "Unknown runmode " + self._runmode + ". Possible are " + ", ".join(possible_runmodes))
 
         if self._runmode=="continue" or self._runmode=="replot":
-            self._suppress_code_writing=(not self.cmdlineargs.recompile_on_continue) or self._runmode=="replot"
-            self._suppress_compilation=(not self.cmdlineargs.recompile_on_continue) or self._runmode=="replot"
+            # --recompile_on_continue counts for a replot as well. Replotting is how a finished run
+            # is visualised differently, and that regularly means changing the expression a plot is
+            # drawn from - a LocalExpressions or a ProjectExpression feeding an interface arrow or a
+            # colour plot. Those live in the generated code, so without a rewrite the new expression
+            # silently plots the old one. A replot still defaults to no compilation, which is what
+            # makes it fast.
+            self._suppress_code_writing=not self.cmdlineargs.recompile_on_continue
+            self._suppress_compilation=not self.cmdlineargs.recompile_on_continue
 
         self._where_expression=self.cmdlineargs.where
 
@@ -4591,7 +4729,7 @@ class Problem(_pyoomph.Problem):
                 perform_interpolation()
                 if not self.is_quiet():
                     print("Remeshing adaption:", s, "of", num_adapt)
-                nref, nunref = self._adapt()
+                nref, nunref = self._agreed_adapt_counts(*self._adapt())
                 if nref == 0 and nunref == 0:
                     no_need_to_reassign = True
                     break
@@ -4631,6 +4769,118 @@ class Problem(_pyoomph.Problem):
         _pyoomph._write_to_log_file("Args: "+str(sys.argv)+os.linesep)
         _pyoomph._write_to_log_file("####################"+os.linesep)
         _pyoomph._write_to_log_file(os.linesep)
+
+
+    def _collect_validation_fingerprint(self)->"dict[str,Any]":
+        """The reduced description of the current state that _write_validation_dump() writes."""
+        dofs,_pinned=self.get_current_dofs()
+        values=numpy.asarray(dofs,dtype=float)
+        # quiet: a handler installed at the end of the run leaves rows this walk cannot name, and
+        # that is expected here - they are collected as "(not described)" below. Without this the
+        # fingerprint would print two lines into the stdout of every tutorial that ends inside a
+        # bifurcation tracker, which is output the harness also reads.
+        types,names=self.get_dof_description(quiet=True)
+        types=numpy.asarray(types,dtype=numpy.int64)
+        n=min(len(values),len(types))
+        values,types=values[:n],types[:n]
+        bytype:dict[str,Any]={}
+        # Type -1 is "not described": get_dof_description() is sized by ndof(), which is the
+        # AUGMENTED count while a bifurcation/orbit handler is installed, and its walk fills the
+        # base entries alone. Those rows are a group of their own rather than silently dropped -
+        # their count alone already tells a reader which handler was still on at the end.
+        for index,name in enumerate(list(names)+[None]):
+            sel=values[types==(index if name is not None else -1)]
+            if not len(sel):
+                continue
+            key=str(name) if name is not None else "(not described)"
+            bytype[key]={"n":int(len(sel)),"min":float(numpy.min(sel)),"max":float(numpy.max(sel)),
+                         "mean":float(numpy.mean(sel)),"l2":float(numpy.sqrt(numpy.sum(sel*sel)))}
+        params:dict[str,float]={}
+        for pname in sorted(self.get_global_parameter_names()):
+            try:
+                params[pname]=float(self.get_global_parameter(pname).nondim_value)
+            except Exception:
+                pass # a parameter carrying something that is not a plain float says nothing here
+        # Sorted, so that an eigensolver returning the same spectrum in another order - which SLEPc
+        # and the built-in spectra backend routinely do - is not reported as a different answer.
+        eigen=[[float(numpy.real(ev)),float(numpy.imag(ev))] for ev in self.get_last_eigenvalues()]
+        eigen.sort()
+        return {"ndof":int(self.ndof()),
+                "time":float(self.get_current_time(dimensional=False,as_float=True)),
+                "params":params,
+                "eigenvalues":eigen,
+                "dofs":bytype,
+                # Recorded so that a comparison can tell the modes apart: with a mesh distributed
+                # over the ranks AND a handler installed, the gathered vector is interleaved per
+                # rank and the per-type grouping above is not trustworthy.
+                "mpi_size":int(get_mpi_nproc()),
+                "distributed":bool(self.is_distributed())}
+
+    def _write_validation_dump(self,from_atexit:bool=False):
+        """Append a reduced fingerprint of the current state to the output directory.
+
+        Only when $PYOOMPH_VALIDATION_DUMP is set, i.e. never during an ordinary run. This is what
+        citools/test_all_tutorial_scripts.py compares a tutorial script against: those scripts
+        carry no validation code of their own - they are documentation, and an assertion in the
+        middle of one is just noise to a reader - and 29 of them write no data file at all, so
+        this is the only place their numbers can be read from.
+
+        Reductions, deliberately, and never the dof vector itself: min/max/mean/l2 per dof TYPE
+        (the names get_dof_description() hands out, e.g. "domain/u") do not change when the dofs
+        are reordered, which is what lets one committed reference serve a serial run, an
+        "mpirun -n 4" run and a run whose mesh adaptation renumbered everything. The global
+        parameter values matter at least as much as the fields: for the fold/Hopf/pitchfork
+        trackers and the arclength continuations, the answer IS a parameter value.
+
+        Called at the top of release(), and from an atexit fallback for the scripts that never
+        reach release() at all - the same pair of paths, and the same weakref, as the
+        elapsed-time log footer.
+        """
+        # Every early exit here has to be taken by EVERY rank or by none: the collection below is
+        # collective, and a condition that differs per rank would leave some ranks inside an
+        # MPI call and the rest past it. These three do not differ - the environment is inherited,
+        # and the other two are properties of the problem.
+        if self._validation_dump_written or not os.environ.get("PYOOMPH_VALIDATION_DUMP"):
+            return
+        if not self.is_initialised() or self._outdir is None:
+            return
+        if from_atexit and get_mpi_nproc()>1:
+            # Not from atexit under MPI. release() is reached by every rank at the same point of
+            # the script, so a collective is safe there; interpreter shutdown is not - the ranks
+            # arrive at their own pace, one may already have finalised MPI or died, and a collective
+            # entered by some of them is a hang at the end of the job rather than a diagnostic.
+            # A script that never releases its Problem therefore has no fingerprint in the MPI pass.
+            # The harness reports that as a MISMATCH, not as an unchecked script: a reference that
+            # names a fingerprint and finds none is indistinguishable from the dump having failed
+            # for a bad reason (the environment variable unset, a crash during collection), so it is
+            # loud by design. The one legitimate case is excused in the spec instead - see
+            # Advanced_Linear_Dynamics/rivulet.py in citools/tutorial_validation/specs.py, which
+            # builds its problem at module level and so is the only script that takes this path.
+            self._validation_dump_written=True
+            print("PYOOMPH_VALIDATION_DUMP: no fingerprint - this problem was never released, and "
+                  "collecting one at interpreter exit is not safe under MPI")
+            return
+        self._validation_dump_written=True
+        try:
+            # On ALL ranks: get_current_dofs() gathers and get_dof_description() merges its
+            # per-rank answers, so both are collective and rank 0 alone cannot enter them.
+            record=self._collect_validation_fingerprint()
+        except Exception as e:
+            # A diagnostic must never be the reason a script fails. Say what went wrong - a silent
+            # miss would show up much later as "no reference data" on a script that has some.
+            print("PYOOMPH_VALIDATION_DUMP: no fingerprint written ("+str(e)+")")
+            return
+        # ...but only rank 0 writes, like the log file: after the gather every rank holds the same
+        # answer, so letting all of them write would put N copies of it into one file.
+        if get_mpi_rank()>0:
+            return
+        try:
+            # One JSON object per line, APPENDED: a script may build several problems one after
+            # another, and a few of them point two problems at the same output directory.
+            with open(os.path.join(self._outdir,"_pyoomph_validation.jsonl"),"a") as vf:
+                vf.write(json.dumps(record,sort_keys=True)+"\n")
+        except OSError as e:
+            print("PYOOMPH_VALIDATION_DUMP: no fingerprint written ("+str(e)+")")
 
 
     def _write_log_footer(self):
@@ -4703,6 +4953,17 @@ class Problem(_pyoomph.Problem):
                     _p._write_log_footer()
             atexit.register(_log_footer_atexit)
 
+        # Same fallback for the validation fingerprint, but not tied to the log file: a script run
+        # with logfile_name=None still has a state worth recording. Registered here rather than in
+        # release() for the same reason as above - a plain script never gets there.
+        if os.environ.get("PYOOMPH_VALIDATION_DUMP"):
+            import atexit, weakref
+            _vself_ref=weakref.ref(self)
+            def _validation_dump_atexit():
+                _p=_vself_ref()
+                if _p is not None:
+                    _p._write_validation_dump(from_atexit=True)
+            atexit.register(_validation_dump_atexit)
 
         if self._runmode=="continue":
             # Resolve --where here and not at the load further down: reading a state header touches
@@ -4888,19 +5149,10 @@ class Problem(_pyoomph.Problem):
                     self._during_initialization=False
                     if not self.is_quiet():
                         print("Initial adaption:",s,"of",self.initial_adaption_steps)
-                    nref,nunref=self._adapt()
-                    if get_mpi_nproc()>1:
-                        # Make sure nref and nunref are all considered
-                        nref_sum = get_mpi_sum(nref)
-                        nunref_sum = get_mpi_sum(nunref)
-                        if nref_sum == 0 and nunref_sum == 0:
-                            no_need_to_reassign = True
-                            break
-                        pass
-                    else:
-                        if nref==0 and nunref==0:
-                            no_need_to_reassign=True
-                            break
+                    nref,nunref=self._agreed_adapt_counts(*self._adapt())
+                    if nref==0 and nunref==0:
+                        no_need_to_reassign=True
+                        break
                     if self.is_distributed() and self.call_load_balance_in_initial_adaption:                        
                         self.load_balance()
                 if self.initial_adaption_steps>0 and not (no_need_to_reassign):
@@ -5596,7 +5848,7 @@ class Problem(_pyoomph.Problem):
             return doflist
         return get_mpi_elementwise_max(doflist)
 
-    def get_dof_description(self):
+    def get_dof_description(self,quiet:bool=False):
         """
         Returns two arrays containing the description of the degrees of freedom.
         The first is a list of dof-type indices, where the i-th entry is the type of the i-th degree of freedom.
@@ -5609,6 +5861,12 @@ class Problem(_pyoomph.Problem):
         dofs its own elements reach, so the per-rank answers are merged and every rank returns the same
         full-length description - which is what the callers need, since the residual vector they index
         it with is gathered as well.
+
+        Args:
+            quiet: Suppress the notes about dofs this walk could not describe. Those notes are
+                worth having when a caller asked about a problem it believes to be plain, but not
+                when it knows a handler is installed and treats the undescribed rows as a group of
+                their own (see Problem._collect_validation_fingerprint).
 
         Returns:
             A pair of arrays containing the dof-type indices and the type names to classify the degrees of freedom.
@@ -5649,7 +5907,8 @@ class Problem(_pyoomph.Problem):
 
         if numpy.any(doflist<0): #type:ignore
             if self.get_bifurcation_tracking_mode()=="azimuthal":
-                print("DOING AZIMUTHAL PATCHING",self.ndof())
+                if not quiet:
+                    print("DOING AZIMUTHAL PATCHING",self.ndof())
                 num_unassigned=len(numpy.argwhere(doflist<0))
                 num_assigned=len(doflist)-num_unassigned
                 
@@ -5677,7 +5936,7 @@ class Problem(_pyoomph.Problem):
                 if has_imag:
                     doflist[2*N_base:3*N_base]=doflist[:N_base]+2*dof_base
             # TODO: Other handlers
-            else:                
+            elif not quiet:
                 print("UNASSIGNED DOF IN DOFLIST")
                 print("NUM:",len(numpy.argwhere(doflist<0)),"of",len(doflist)) #type:ignore
 
@@ -6222,13 +6481,152 @@ class Problem(_pyoomph.Problem):
     def _reactivate_bifurcation_tracking_after_adaption(self):
         if self._bifurcation_reactivation_after_adaptation is not None:
             info=self._bifurcation_reactivation_after_adaptation
+            # The adaptation interpolated the continuation tangent onto the new mesh and put it back
+            # (see the has_arclength_data block in _adapt_with_interfacial_errors), and
+            # activate_bifurcation_tracking below opens with an unconditional
+            # reset_arc_length_parameters() that throws it away again. Grab it here so the carry is
+            # not wasted -- but see _restore_carried_arclength_tangent for what can and cannot be
+            # restored, and why it is off by default.
+            carried=None
+            if self._carry_arclength_tangent_across_tracked_adapt:
+                dd=self.get_arclength_dof_derivative_vector()
+                if len(dd)>0:
+                    # The WHOLE arclength state, not just the tangent.
+                    # reset_arc_length_parameters() clears six scalars as well as Dof_derivative,
+                    # and two of them are load-bearing: the tangent was normalised onto
+                    # (dp/ds)^2 + theta^2*|dU/ds|^2 = 1 under the theta in force HERE, so restoring
+                    # it with theta^2 back at 1 leaves a tangent that does not satisfy the constraint
+                    # in the metric now in force (measured 3.7e-5 off under an l2 inner product, and
+                    # invisible on a problem that happens to run at theta^2 = 1); and
+                    # Continuation_direction reset to +1 can send the next step back down the branch
+                    # it just came up.
+                    #
+                    # The theta^2 captured here is the OLD mesh's, deliberately: it is the value the
+                    # carried tangent is normalised against, so the pair is coherent the moment it
+                    # goes back. It is not the value the NEW mesh should run at -- theta^2 depends on
+                    # ndof for the "ndof" metric (1/79 -> 1/159 across one refinement here) and on
+                    # the reassembled mass matrix for "l2"/"mass" -- and it does not have to be:
+                    # _retune_arclength_theta() at the top of the next arclength step re-derives it
+                    # on the new mesh, renormalises the tangent with it and returns the ds rescale.
+                    # That retune is the mechanism for exactly this, and the restored tangent is what
+                    # ENABLES it: with no tangent it returns 1.0 early, so before this carry theta^2
+                    # silently stayed at the reset value of 1 after every tracked adaptation whatever
+                    # the user had configured, and the step after had to drag it back -- charging a
+                    # 5.8% unintended rescale of the user's ds (ds_factor 0.9423 against 0.9999999
+                    # with the carry). Keeping the metric alive across a tracked adaptation is the
+                    # bigger half of what this carry is for.
+                    carried=(numpy.array(dd),
+                             numpy.array(self.get_arclength_dof_current_vector()),
+                             list(self._get_arclength_state()))
             self.deactivate_bifurcation_tracking()            
             print("Reactivating bifurcation tracking after adaption with info",info,"eigenvalue",self._last_eigenvalues)
             self.activate_bifurcation_tracking(info["param"],info["mode"],azimuthal_mode=info["azimuthal_m"],cartesian_wavenumber_k=info["cartesian_k"],eigenvector_scaling=info.get("eigenvector_scaling","unit"))
             self._bifurcation_reactivation_after_adaptation=None
-            #self.reset_arc_length_parameters() # There is not much you can do here
+            if carried is not None:
+                self._restore_carried_arclength_tangent(*carried)
             
             
+    def _restore_carried_arclength_tangent(self,dof_deriv:NPFloatArray,dof_current:NPFloatArray,state:list[float])->bool:
+        """Put the adaptation's interpolated continuation tangent back after a tracker was reinstalled.
+
+        The adaptation interpolates the tangent onto the new mesh properly -- it arrives with the
+        arclength invariant at 2.2e-16 -- and then activate_bifurcation_tracking's unconditional
+        reset_arc_length_parameters() discards it. That reset is right for a user installing a
+        tracker fresh, where the existing tangent belongs to a different continuation, and wrong for
+        the reactivation-after-adapt caller, which is the only one that comes through here.
+
+        Restored: the tangent, and all six scalars reset_arc_length_parameters() clears
+        (theta^2, the Jacobian sign, the continuation direction, the parameter derivative, the
+        first-sign-change flag and "a step has been taken") -- via the C++ _get/_set_arclength_state
+        pair, because those six only make sense together. theta^2 in particular: the tangent is
+        normalised against it, so a tangent restored under theta^2 = 1 does not satisfy the
+        constraint at all.
+
+        NOT restored, and not recoverable from what the adaptation stashes: the tracker block of the
+        tangent. Slots 5 and 6 carry d(base dof)/ds and the base dof values; the augmented tangent
+        also needs d(eigenvector)/ds and d(tracked parameter)/ds, and slots 3 and 4 carry the
+        eigenvector itself, not its derivative along the branch. So the tracker block is zero-padded,
+        which keeps the invariant exactly (appending zeros does not change the norm) and keeps the
+        base direction exact.
+
+        A partial tangent sounds worse than letting it be recomputed, and it is not, because the
+        recompute does not happen in time to be a predictor: with no tangent the next step has
+        nothing to predict along and oomph-lib recomputes only AFTER it. Measured on a tracked Bratu
+        fold locus, first post-adaptation Newton step, same iteration count throughout:
+
+            forward     2.36e-07 -> 8.71e-08   (2.7x)
+            reversed    2.38e-07 -> 8.69e-08   (2.7x)
+            3 levels    5.91e-08 -> 1.10e-08   (5.4x)
+
+        Never worse, in any configuration run. The zero-padded tracker block is therefore a bound on
+        how much a FULL carry could still add, not a defect -- stash d(eigenvector)/ds as well and
+        this becomes a faithful restore.
+
+        The LARGER effect is on the metric rather than the predictor, and only shows with a
+        configured inner product. theta^2 is ndof-dependent for "ndof" and mass-matrix-dependent for
+        "l2"/"mass", so it must CHANGE across an adaptation; _retune_arclength_theta() does that at
+        the top of the next step, but it returns 1.0 early when there is no tangent to retune from.
+        So without this carry theta^2 stayed at the reset value of 1 after every tracked adaptation,
+        and the next step dragged it back at the cost of a 5.8% rescale of the user's ds. Measured,
+        first post-adaptation step:
+
+            metric  theta^2 after the adapt   ds_factor
+            ndof    1    -> 1/159             0.9423     (no carry)
+                    1/79 -> 1/159             0.9999999  (carried)
+            l2      1      -> 0.01263         0.9427     (no carry)
+                    0.0255 -> 0.01263         0.9999998  (carried)
+
+        dev_docs/mpi_augmented_systems.md section 14.
+        """
+        n=self.ndof()
+        if len(dof_deriv)==n:
+            padded_deriv,padded_current=dof_deriv,dof_current
+        elif len(dof_deriv)<n:
+            padded_deriv=numpy.pad(dof_deriv,(0,n-len(dof_deriv))) #type:ignore
+            padded_current=numpy.pad(dof_current,(0,n-len(dof_current))) #type:ignore
+        else:
+            # The carried vector is LONGER than the current dof vector. Nothing sensible to do: a
+            # truncation would drop base dofs, not padding.
+            return False
+        self._update_dof_vectors_for_continuation(padded_deriv,padded_current)
+        # The six scalars BEFORE the tangent is used or recomputed -- theta^2 above all, because
+        # calculate_continuation_derivatives normalises against it. Parameter_derivative is one of the
+        # six, so it is not set separately.
+        self._set_arclength_state(state)
+        # And now the tracker block, which the padding above left at zero and which is NOT a small
+        # correction: measured on a Bratu fold locus the true tracker block has norm 0.336 against a
+        # base block of 0.0058, so it is 58x the larger part and the zero-padded vector sits at
+        # cos = 0.017 from the real tangent -- 89 degrees off, missing ~98% of it. The critical
+        # eigenvector rotates along a locus far faster than the base solution moves.
+        #
+        # It does not have to be carried. compute_arclength_tangent solves the AUGMENTED system
+        # against dR/dparameter, which is exact in every block -- the eigenvector rows included -- for
+        # one linear solve (1.6 ms here) and no history storage at all. Stashing d(eigenvector)/ds
+        # instead would need two more history slots for every dof of every problem in the library,
+        # and would still only approximate what this computes exactly.
+        #
+        # Measured, first post-adaptation continuation step: 1 Newton iteration instead of 2, and the
+        # step lands where a run that adapted BEFORE continuing lands, to 9e-7 -- against 3% out for
+        # both the zero-padded carry and no carry at all.
+        #
+        # Non-fatal: the call wants a non-singular Jacobian, which the augmented system has at the
+        # bifurcation the plain one is singular at. If a configuration turns up where it is not, the
+        # zero-padded tangent above is left in place, which is what the measurements say is still
+        # better than nothing.
+        if self._last_arclength_parameter is not None:
+            try:
+                # Stationary steppers, for the same reason as the GUI's _compute_continuation_tangent:
+                # the solve behind this wants the stationary Jacobian, and nothing here guarantees the
+                # steppers are steady on arrival.
+                with self.steady_time_steppers():
+                    self._compute_arclength_tangent(self._last_arclength_parameter)
+            except Exception as e:
+                if not self.is_quiet():
+                    print("Could not recompute the augmented arclength tangent after the adaptation ("
+                          +type(e).__name__+": "+str(e)+"); keeping the carried base tangent with a "
+                          "zero tracker block.")
+        return True
+
 
 
     def _claim_unique_ccode_dir(self,subname:str)->None:
@@ -6353,15 +6751,34 @@ class Problem(_pyoomph.Problem):
             tp.set_time(t)
     
 
-    def define_global_parameter(self, **params: float) -> _pyoomph.GiNaC_GlobalParam:
+    def define_global_parameter(self, unit:ExpressionOrNum=1, **params: ExpressionOrNum) -> _pyoomph.GiNaC_GlobalParam:
         r"""
         Define a single global parameter for the problem.
 
         Args:
+            unit: The physical unit of the parameter, e.g. ``unit=pascal``. It also fixes the scale the
+                parameter is expanded with in the generated code: with ``unit=1*pico*liter`` the
+                parameter enters an expression as its stored number times 1e-15*meter^3, not as a
+                litre with a 1e12-larger number. Defaults to 1, i.e. a dimensionless parameter.
+                Since this is a keyword of this method, a parameter cannot itself be named ``unit``.
             **params: Exactly one keyword argument giving the parameter name and its initial value.
+                With a ``unit``, the value may be dimensional (``volume=1.53*pico*liter``); a plain
+                number is read as being in units of ``unit``.
 
         Returns:
             _pyoomph.GiNaC_GlobalParam: The defined global parameter, which can be used in expressions.
+
+        A parameter's unit cannot be changed afterwards, and cannot be set at all once the problem has
+        been initialised, because the generated code has baked its numerical factor in. Note that a
+        dimensional initial value alone is not enough to declare one: ``0*liter`` is exactly ``0`` in
+        GiNaC and carries no unit, so the ``unit`` keyword is required whenever the parameter is meant
+        to be dimensional.
+
+        The current value is read and written through
+        :py:attr:`~pyoomph.GiNaC_GlobalParam.value`, which is dimensional for a parameter with a unit.
+        :py:attr:`~pyoomph.GiNaC_GlobalParam.nondim_value` is the stored number, i.e. the value in
+        units of ``unit`` - that is what state files, arclength step sizes and parameter derivatives
+        are in terms of.
 
         .. deprecated::
             Passing more than one keyword argument at once (to define several parameters in a
@@ -6371,7 +6788,23 @@ class Problem(_pyoomph.Problem):
             declared return type here only reflects the single-parameter form; the multi-parameter
             form's actual tuple return is not statically visible.
         """
+        # "no unit given" means numerically 1, however it was spelled - a plain 1 or Expression(1).
+        if isinstance(unit, (int, float)):
+            has_unit = (unit != 1)
+        elif isinstance(unit, _pyoomph.Expression):
+            has_unit = not unit.is_equal(_pyoomph.Expression(1))
+        else:
+            has_unit = True
+        if len(params) == 0:
+            raise RuntimeError(
+                "define_global_parameter(...) needs exactly one <name>=<value> keyword argument. Note "
+                "that 'unit' is this method's own keyword, for the parameter's physical unit, so a "
+                "global parameter cannot be named 'unit'.")
         if len(params) > 1:
+            if has_unit:
+                raise RuntimeError(
+                    "define_global_parameter(..., unit=...) cannot define several parameters at once, "
+                    "since one unit cannot serve all of them. Call it once per parameter.")
             warnings.warn(
                 "define_global_parameter(...) called with more than one keyword argument at once - "
                 "this legacy form (returning a tuple of parameters) is deprecated. Call "
@@ -6380,10 +6813,29 @@ class Problem(_pyoomph.Problem):
                 DeprecationWarning,
                 stacklevel=2,
             )
+        if has_unit and self.is_initialised():
+            raise RuntimeError(
+                "Cannot give the global parameter " + ", ".join(params.keys()) + " a unit after the "
+                "problem has been initialised: the generated code has already baked the unit's "
+                "numerical factor in. Declare it with its unit in define_problem().")
         res = []
         for p, v in params.items():
-            res.append(self.get_global_parameter(p))
-            res[-1].value = v
+            param = self.get_global_parameter(p)
+            if has_unit:
+                param._set_unit(unit)
+            elif isinstance(v, _pyoomph.Expression):
+                # A dimensional value with no unit given. Inferring the unit from it was deliberately
+                # not done: the unit also fixes the scale the parameter is expanded with, and that must
+                # not silently depend on whatever the initial value happened to be.
+                _factor, vunit, _rest, success = _pyoomph.GiNaC_collect_units(v)
+                if not success or not vunit.is_equal(_pyoomph.Expression(1)):
+                    raise RuntimeError(
+                        "The global parameter '" + p + "' was given the dimensional value " + str(v) +
+                        ", but no unit. Pass the unit explicitly, e.g. define_global_parameter(" + p +
+                        "=" + str(v) + ", unit=" + str(vunit) + "), which also fixes the scale the "
+                        "parameter is expanded with in the generated code.")
+            param.value = v
+            res.append(param)
         if len(res) == 1:
             return res[0]
         else:
@@ -6647,71 +7099,63 @@ class Problem(_pyoomph.Problem):
             # has already refused anything that would need a renumbering.
             self.reapply_boundary_conditions()
             self.reapply_boundary_conditions() # Must be done twice to correctly setup the equation remapping
-        ntstep=self.ntime_stepper()
-        was_steady=[False]*ntstep
-        for i in range(ntstep):
-            ts=self.time_stepper_pt(i)
-            was_steady[i]=ts.is_steady()
-            ts.make_steady()
-        self.actions_before_eigen_solve(must_not_renumber=tracking)
-        self.invalidate_cached_mesh_data(only_eigens=True)
-        self.setup_forced_zero_dof_list_for_eigenproblems()
-        eigen_solver=self.get_eigen_solver()
-        # On a distributed problem each rank assembles only its own row block, and a backend that
-        # cannot see that would quietly solve the block as if it were the whole eigenproblem and
-        # return plausible, wrong eigenvalues.
-        #
-        # No eigensolver pyoomph ships answers no any more: SLEPc is genuinely distributed, and the
-        # scipy/ARPACK family (including the Pardiso and Accelerate shift-invert variants derived from
-        # it) gathers onto rank 0 instead of refusing. The check stays for a backend defined outside
-        # pyoomph, which is the only thing that can still trip it.
-        if self.is_distributed() and not eigen_solver.distributed_possible():
-            raise RuntimeError("The eigensolver '"+str(getattr(eigen_solver,"idname",type(eigen_solver).__name__))+"' cannot solve an eigenproblem on a distributed (--distribute) problem. Use SLEPc instead, e.g. problem.set_eigensolver('slepc_mumps'), or run without --distribute.")
-        if ncv is not None:
-            eigen_solver.ncv=ncv
-        self._last_eigenvalues,self._last_eigenvectors,J,M=eigen_solver.solve(n,shift=shift,sort=sort,which=which,OPpart=OPpart,v0=v0,target=target)
-        self._last_eigenvalues, self._last_eigenvectors=self._last_eigenvalues.copy(),self._last_eigenvectors.copy()
-        if filter is not None:
-            filtered_indices=numpy.array([filter(ev) for ev in self._last_eigenvalues]).nonzero()
-            self._last_eigenvalues=self._last_eigenvalues[filtered_indices]
-            self._last_eigenvectors=self._last_eigenvectors[filtered_indices]        
+        with self.steady_time_steppers():
+            self.actions_before_eigen_solve(must_not_renumber=tracking)
+            self.invalidate_cached_mesh_data(only_eigens=True)
+            self.setup_forced_zero_dof_list_for_eigenproblems()
+            eigen_solver=self.get_eigen_solver()
+            # On a distributed problem each rank assembles only its own row block, and a backend that
+            # cannot see that would quietly solve the block as if it were the whole eigenproblem and
+            # return plausible, wrong eigenvalues.
+            #
+            # No eigensolver pyoomph ships answers no any more: SLEPc is genuinely distributed, and the
+            # scipy/ARPACK family (including the Pardiso and Accelerate shift-invert variants derived from
+            # it) gathers onto rank 0 instead of refusing. The check stays for a backend defined outside
+            # pyoomph, which is the only thing that can still trip it.
+            if self.is_distributed() and not eigen_solver.distributed_possible():
+                raise RuntimeError("The eigensolver '"+str(getattr(eigen_solver,"idname",type(eigen_solver).__name__))+"' cannot solve an eigenproblem on a distributed (--distribute) problem. Use SLEPc instead, e.g. problem.set_eigensolver('slepc_mumps'), or run without --distribute.")
+            if ncv is not None:
+                eigen_solver.ncv=ncv
+            self._last_eigenvalues,self._last_eigenvectors,J,M=eigen_solver.solve(n,shift=shift,sort=sort,which=which,OPpart=OPpart,v0=v0,target=target)
+            self._last_eigenvalues, self._last_eigenvectors=self._last_eigenvalues.copy(),self._last_eigenvectors.copy()
+            if filter is not None:
+                filtered_indices=numpy.array([filter(ev) for ev in self._last_eigenvalues]).nonzero()
+                self._last_eigenvalues=self._last_eigenvalues[filtered_indices]
+                self._last_eigenvectors=self._last_eigenvectors[filtered_indices]        
 
-        # This is the BASE mode (or, while a normal-mode tracker is installed, the tracked one - see
-        # the docstring), and either way the per-eigenvalue mode arrays of whatever ran before belong
-        # to eigenvalues that are no longer here. They are read POSITIONALLY, so leaving them in place
-        # labelled these ones with somebody else's modes: after solve_eigenproblem(3, azimuthal_m=5),
-        # a plain solve_eigenproblem(3) reported its base-state eigenvalues as m=5 and
-        # _critical_normal_mode() answered ("m", 5) for them; with a matching length (a scan of 2
-        # modes, then a plain solve of twice the count) the bifurcation GUI showed half of a
-        # base-state spectrum under m=5. The mode-scan branch below fills them in again for its own
-        # spectrum, and solve()/arclength_continuation() already clear them for the same reason.
-        self._last_eigenvalues_m=None
-        self._last_eigenvalues_k=None
+            # This is the BASE mode (or, while a normal-mode tracker is installed, the tracked one - see
+            # the docstring), and either way the per-eigenvalue mode arrays of whatever ran before belong
+            # to eigenvalues that are no longer here. They are read POSITIONALLY, so leaving them in place
+            # labelled these ones with somebody else's modes: after solve_eigenproblem(3, azimuthal_m=5),
+            # a plain solve_eigenproblem(3) reported its base-state eigenvalues as m=5 and
+            # _critical_normal_mode() answered ("m", 5) for them; with a matching length (a scan of 2
+            # modes, then a plain solve of twice the count) the bifurcation GUI showed half of a
+            # base-state spectrum under m=5. The mode-scan branch below fills them in again for its own
+            # spectrum, and solve()/arclength_continuation() already clear them for the same reason.
+            self._last_eigenvalues_m=None
+            self._last_eigenvalues_k=None
 
-        #self._last_eigenvectors=numpy.transpose(self._last_eigenvectors)
-        if (not self.is_quiet()) and (not quiet) :
-            if report_accuracy:
-                for i,l in enumerate(self._last_eigenvalues):
-                    v=self._last_eigenvectors[i,:]
-                    # J and M are (nrow_local x n) on a distributed problem while v is replicated at full
-                    # length, so these products give this rank's rows of the residual and the max over
-                    # them is a partial one. norm(v) needs no reduction -- v is already global.
-                    lhs =l*(M@v) #type:ignore
-                    rhs=J@v #type:ignore
-                    diff=lhs-rhs #type:ignore
-                    abs_err=numpy.max(numpy.absolute(diff)) if diff.shape[0]>0 else 0.0 #type:ignore
-                    if get_mpi_nproc()>1:
-                        abs_err=get_mpi_max(abs_err)
-                    rel_err=abs_err/numpy.linalg.norm(v)
-                    print("Eigenvalue",i,":",l,"Error (abs/rel):",abs_err,rel_err) #type:ignore
-                pass
-            else:
-                for i,l in enumerate(self._last_eigenvalues):
-                    print("Eigenvalue",i,":",l)
-        for i in range(ntstep):
-            if not was_steady[i]:
-                self.time_stepper_pt(i).undo_make_steady()
-        return self._last_eigenvalues,self._last_eigenvectors
+            #self._last_eigenvectors=numpy.transpose(self._last_eigenvectors)
+            if (not self.is_quiet()) and (not quiet) :
+                if report_accuracy:
+                    for i,l in enumerate(self._last_eigenvalues):
+                        v=self._last_eigenvectors[i,:]
+                        # J and M are (nrow_local x n) on a distributed problem while v is replicated at full
+                        # length, so these products give this rank's rows of the residual and the max over
+                        # them is a partial one. norm(v) needs no reduction -- v is already global.
+                        lhs =l*(M@v) #type:ignore
+                        rhs=J@v #type:ignore
+                        diff=lhs-rhs #type:ignore
+                        abs_err=numpy.max(numpy.absolute(diff)) if diff.shape[0]>0 else 0.0 #type:ignore
+                        if get_mpi_nproc()>1:
+                            abs_err=get_mpi_max(abs_err)
+                        rel_err=abs_err/numpy.linalg.norm(v)
+                        print("Eigenvalue",i,":",l,"Error (abs/rel):",abs_err,rel_err) #type:ignore
+                    pass
+                else:
+                    for i,l in enumerate(self._last_eigenvalues):
+                        print("Eigenvalue",i,":",l)
+            return self._last_eigenvalues,self._last_eigenvectors
 
 
 
@@ -6747,8 +7191,10 @@ class Problem(_pyoomph.Problem):
         for i in range(numadapt):
             
             with self.custom_adapt(True):
-                nref,nunref=self.adapt()
-                if nref==0 and nunref==0:                    
+                nref,nunref=self._agreed_adapt_counts(*self.adapt())
+                if nref==0 and nunref==0:
+                    # Agreed, not rank-local: what this returns past is self.solve() and
+                    # solve_eigenproblem(), both collective. See _agreed_adapt_counts.
                     return self.get_last_eigenvalues()[0],self.get_last_eigenvectors()[0]
             if resolve_base_state:
                 self.solve()
@@ -7019,62 +7465,76 @@ class Problem(_pyoomph.Problem):
         self._set_arc_length_theta_sqr(float(theta_new))
         return abs(dp0)/abs(dp_new)
 
-    def arclength_continuation(self, parameter: str | _pyoomph.GiNaC_GlobalParam, step: float, *,
-                              spatial_adapt: int = 0, max_ds: float | None = None,
+    def arclength_continuation(self, parameter: str | _pyoomph.GiNaC_GlobalParam, step: ExpressionOrNum, *,
+                              spatial_adapt: int = 0, max_ds: ExpressionOrNum | None = None,
                               max_newton_iterations: int | None = None,
                               newton_relaxation_factor: float | None = None,
                               newton_solver_tolerance: float | None = None,
-                              min_ds: float | None = None, dof_direction: list[float] | None = None,
+                              min_ds: ExpressionOrNum | None = None, dof_direction: list[float] | None = None,
                               globally_convergent_newton: bool | None = False) -> float:
         """
         Perform arclength continuation on the basis of a given parameter.
 
         Args:
             parameter (Union[str, _pyoomph.GiNaC_GlobalParam]): The parameter to perform arclength continuation on.
-            step (float): The step for the continuation.
+            step: The step for the continuation. For a parameter declared with a unit this may be given
+                dimensionally, e.g. ``ds=1*pico*liter``; a plain number is taken to be in units of that
+                parameter's ``unit``.
             spatial_adapt (int, optional): The level of spatial adaptation. Defaults to 0.
-            max_ds (float, optional): The maximum step size. Defaults to None.
+            max_ds (optional): The maximum step size, dimensional or not, as ``step``. Defaults to None.
             max_newton_iterations (int, optional): The maximum number of Newton iterations. Defaults to None.
             newton_relaxation_factor (float, optional): The relaxation factor for the Newton solver. Defaults to None.
             newton_solver_tolerance (float, optional): The tolerance for the Newton solver. Defaults to None.
-            min_ds (float, optional): The minimum step size. Defaults to None.
+            min_ds (optional): The minimum step size, dimensional or not, as ``step``. Defaults to None.
             dof_direction (List[float], optional): The direction of degrees of freedom. Defaults to None.
             globally_convergent_newton (bool, optional): Whether to use globally convergent Newton solver. Defaults to False.
 
         Returns:
-            float: The new step size for the continuation.
+            float: The new step size for the continuation, always as a plain number in units of the
+            parameter's ``unit`` - so that the usual ``ds=problem.arclength_continuation(p,ds,...)``
+            loop keeps working, and keeps doing arithmetic on a number rather than on an expression.
         """
         if spatial_adapt>0 and self.get_bifurcation_tracking_mode()!="":
-            raise RuntimeError("Cannot perform spatial adaptation during arclength continuation when bifurcation tracking is active. You can do the arclength step with spatial_adapt=0 followed by a solve(spatial_adapt="+str(spatial_adapt)+") to achieve a similar effect.")
+            # Kept, and measured rather than assumed: adapting INSIDE an arclength step changes ndof
+            # halfway through it, so the arclength constraint the step is solving against stops
+            # meaning anything. oomph then rejects the step and halves Ds for ever -- 40+ rejections
+            # down to Ds=1e-13 on a Bratu fold locus -- rather than failing outright. The workaround
+            # named below is a genuine one now that the tracker survives an adaptation; before the
+            # reactivation fix in _adapt_with_interfacial_errors it was broken too.
+            raise RuntimeError("Cannot perform spatial adaptation during arclength continuation when bifurcation tracking is active. Do the arclength step with spatial_adapt=0 followed by a solve(spatial_adapt="+str(spatial_adapt)+"), which adapts and keeps the bifurcation tracked.")
         self._activate_solver_callback()        
         self.invalidate_cached_mesh_data()
         if not self.is_initialised():
             self.initialise()
             self._activate_solver_callback()
 
-        step = float(step)
+        if isinstance(parameter, _pyoomph.GiNaC_GlobalParam):
+            parameter = parameter.get_name()
+
+        if parameter not in self.get_global_parameter_names():
+            raise RuntimeError("Cannot perform arclength continuation in parameter '" + parameter + "' since it is not part of the problem")
+
+        # The step sizes are nondimensionalised only here, once the parameter is known: oomph-lib steps
+        # the parameter's stored number, so a step is in units of that parameter's unit. A plain number
+        # passes through unchanged, which is what every existing script hands in.
+        param_for_step = self.get_global_parameter(parameter)
+        step = param_for_step.nondimensionalise(step)
         # Re-derive theta^2 from the configured inner product BEFORE the step, so the constraint this
         # step imposes and the tangent it predicts along are consistent with each other. ds is rescaled
         # by the same call, since a changed metric buys a different step for the same number.
         step *= self._retune_arclength_theta()
         if max_ds is not None:
-            max_ds = float(max_ds)
+            max_ds = param_for_step.nondimensionalise(max_ds)
 
         if min_ds is not None:
             old_min_ds = self.minimum_arclength_ds
-            self.minimum_arclength_ds = min_ds
-
-        if isinstance(parameter, _pyoomph.GiNaC_GlobalParam):
-            parameter = parameter.get_name()
-            
-        if parameter not in self.get_global_parameter_names():
-            raise RuntimeError("Cannot perform arclength continuation in parameter '" + parameter + "' since it is not part of the problem")
+            self.minimum_arclength_ds = param_for_step.nondimensionalise(min_ds)
         
         if self.warn_about_unused_global_parameters and not self._is_global_parameter_used(parameter):
             if self.warn_about_unused_global_parameters=="error":
-                raise RuntimeError("Arclength continuation in the global parameter '" + parameter + "', which is used in the problem. This may lead to unexpected behaviour. Have you defined it with define_global_parameter? Or have you overridden it by e.g. '" + parameter + "=<value>' instead of '" + parameter + ".value=<value>'? Have you defined it via define_global_parameter? Or have you overridden it by e.g. '" + parameter + "=<value>' instead of '" + parameter + ".value=<value>'?  Set <Problem>.warn_about_unused_global_parameters to False to suppress this error.")
+                raise RuntimeError("Arclength continuation in the global parameter '" + parameter + "', which is NOT used in the problem. This may lead to unexpected behaviour. Have you defined it with define_global_parameter? Or have you overridden it by e.g. '" + parameter + "=<value>' instead of '" + parameter + ".value=<value>'? Have you defined it via define_global_parameter? Or have you overridden it by e.g. '" + parameter + "=<value>' instead of '" + parameter + ".value=<value>'?  Set <Problem>.warn_about_unused_global_parameters to False to suppress this error.")
             else:
-                print("WARNING: Arclength continuation in the global parameter '" + parameter + "', which is used in the problem. This may lead to unexpected behaviour. Set <Problem>.warn_about_unused_global_parameters to False to suppress this warning.")
+                print("WARNING: Arclength continuation in the global parameter '" + parameter + "', which is NOT used in the problem. This may lead to unexpected behaviour. Set <Problem>.warn_about_unused_global_parameters to False to suppress this warning.")
                 
         if self._bifurcation_tracking_parameter_name is not None:
             if parameter == self._bifurcation_tracking_parameter_name:
@@ -7136,19 +7596,22 @@ class Problem(_pyoomph.Problem):
             self.minimum_arclength_ds = old_min_ds  # type:ignore
         return newds
 
-    def go_to_param(self, _param:"dict[str,float] | None"=None, *, reset_pars:bool=True, startstep:float | None=None, call_after_step:Callable[[float], None] | None=None,final_adaptive_solve:bool | int=False,max_newton_iterations:int | None=None, epsilon:float=1e-6, max_step:float | None=None,**kwargs:float)->None:
+    def go_to_param(self, _param:"dict[str,ExpressionOrNum] | None"=None, *, reset_pars:bool=True, startstep:ExpressionOrNum | None=None, call_after_step:Callable[[float], None] | None=None,final_adaptive_solve:bool | int=False,max_newton_iterations:int | None=None, epsilon:ExpressionOrNum=1e-6, max_step:ExpressionOrNum | None=None,**kwargs:ExpressionOrNum)->None:
         """
         Perform arclength continuation in a parameter until we reach the desired value.
 
         Args:
             reset_pars (bool, optional): Whether to reset arc length parameters. Defaults to True.
-            startstep (float, optional): The initial step size for the parameter continuation. Defaults to None.
+            startstep (optional): The initial step size for the parameter continuation. Defaults to None.
             call_after_step (Callable[[float],None], optional): A function to call after each step. If it returns "stop", we stop any further continuation. Defaults to None.
             final_adaptive_solve (Union[bool,int], optional): Whether to perform a final adaptive solve. Defaults to False.
             max_newton_iterations (int, optional): The maximum number of Newton iterations. Defaults to None.
             epsilon: The tolerance for considering as converged to the parameter
             max_step: The maximum step size for the continuation. Defaults to None.
-            **kwargs (float): The parameter name and desired value.
+            **kwargs: The parameter name and desired value. For a parameter declared with a unit the
+                value may be dimensional, e.g. ``go_to_param(volume=10*pico*liter)``; so may
+                ``startstep``, ``max_step`` and ``epsilon``. A plain number is taken to be in units of
+                that parameter's ``unit``.
 
         Raises:
             RuntimeError: If more than one parameter is provided.
@@ -7163,12 +7626,22 @@ class Problem(_pyoomph.Problem):
         if len(kwargs) != 1:
             raise RuntimeError("Please only give one parameter as keyword argument (you might have misspelled an optional keyword argument)!")
         pname:str=""
-        desired_val:float=0.0
+        desired_val_in:ExpressionOrNum=0.0
         for a, b in kwargs.items():
             pname = a
-            desired_val = float(b)
+            desired_val_in = b
         if pname not in self.get_global_parameter_names():
-            raise RuntimeError("Cannot go to parameter "+str(pname)+"="+str(desired_val)+", since the parameter '"+str(pname)+"' is not part of the problem. Available parameters are: "+str(self.get_global_parameter_names()))
+            raise RuntimeError("Cannot go to parameter "+str(pname)+"="+str(desired_val_in)+", since the parameter '"+str(pname)+"' is not part of the problem. Available parameters are: "+str(self.get_global_parameter_names()))
+        # The target and the step bounds are converted only once the parameter is known, since for a
+        # parameter with a unit they may be dimensional. Everything below this point is the stored
+        # number, which is what arclength continuation steps.
+        param_to_go = self.get_global_parameter(pname)
+        desired_val:float = param_to_go.nondimensionalise(desired_val_in)
+        if startstep is not None:
+            startstep = param_to_go.nondimensionalise(startstep)
+        if max_step is not None:
+            max_step = param_to_go.nondimensionalise(max_step)
+        epsilon = param_to_go.nondimensionalise(epsilon)
         if not self.is_initialised():
             self.initialise()
 
@@ -7178,7 +7651,7 @@ class Problem(_pyoomph.Problem):
             self.reapply_boundary_conditions() # Must be done twice to correctly setup the eqn_remapping
 
 
-        ds = desired_val - self.get_global_parameter(pname).value
+        ds = desired_val - self.get_global_parameter(pname).nondim_value
         if max_step is not None:
             if abs(ds) > abs(max_step):
                 ds = abs(max_step) * (1 if ds > 0 else -1)
@@ -7189,12 +7662,12 @@ class Problem(_pyoomph.Problem):
                 ds=-ds
             if abs(dsold)<abs(ds):
                 ds=abs(dsold)*(-1 if ds<0 else 1)
-        while abs(desired_val - self.get_global_parameter(pname).value) > epsilon:
-            ds = self.arclength_continuation(pname, ds, max_ds=desired_val - self.get_global_parameter(pname).value,max_newton_iterations=max_newton_iterations)
+        while abs(desired_val - self.get_global_parameter(pname).nondim_value) > epsilon:
+            ds = self.arclength_continuation(pname, ds, max_ds=desired_val - self.get_global_parameter(pname).nondim_value,max_newton_iterations=max_newton_iterations)
             #print("AFTER DS WE HAVE NEW DS",ds,"param deriv",self.get_arc_length_parameter_derivative())
             if reset_pars:
                 self.reset_arc_length_parameters()
-                if ds * (desired_val - self.get_global_parameter(pname).value) < 0:
+                if ds * (desired_val - self.get_global_parameter(pname).nondim_value) < 0:
                     ds *= -1  # Always move towards the parameter
             if call_after_step is not None:
                 if call_after_step(ds)=="stop":
@@ -7202,7 +7675,7 @@ class Problem(_pyoomph.Problem):
             if max_step is not None:
                 if abs(ds) > abs(max_step):
                     ds = abs(max_step) * (1 if ds > 0 else -1)
-        self.get_global_parameter(pname).value = desired_val
+        self.get_global_parameter(pname).nondim_value = desired_val
         if self.max_refinement_level > 0 and final_adaptive_solve:
             if isinstance(final_adaptive_solve,bool) and final_adaptive_solve:
                 self.solve(spatial_adapt=self.max_refinement_level,max_newton_iterations=max_newton_iterations)
@@ -7220,7 +7693,119 @@ class Problem(_pyoomph.Problem):
         self._last_eigenvalues_k=None
 
     # Warning: This must be used with "for parameter, eigenvalue in find_bifurcation_via_eigenvalues(...):"
-    def find_bifurcation_via_eigenvalues(self, parameter:str | _pyoomph.GiNaC_GlobalParam, initstep:float, shift:None | float | complex=0, neigen:int=6, spatial_adapt:int=0, epsilon:float=1e-8, reset_arclength:bool=False, max_ds:float | Callable[[float], float] | None=None, stay_stable_file:str | None=None, before_eigensolving:Callable[[float], None] | None=None, do_solve:bool=True, azimuthal_m:int | list[int] | None=None, normal_mode_k:ExpressionNumOrNone=None, eigenindex:int=0):
+    @staticmethod
+    def eigenvector_overlap(a:"NPComplexArray | NPFloatArray",b:"NPComplexArray | NPFloatArray")->float:
+        """How much two eigenvectors are the same mode, on a 0..1 scale, ignoring scale and phase.
+
+        An eigenvector is only defined up to a complex factor, so a comparison has to be invariant
+        under one. ``|<a,b>| / (|a| |b|)`` with the HERMITIAN inner product is: replacing a by alpha*a
+        and b by beta*b multiplies the numerator by ``|alpha||beta|`` and the denominator by the same.
+        Taking the modulus is what removes the phase; the real part alone would not, and would report
+        two copies of one mode differing by a phase of pi as perfectly anti-correlated.
+
+        A complex pair is a second ambiguity on top of that, and a separate one: a solver may return
+        either member, and conj(v) is NOT a rescaling of v. So the comparison is also taken against
+        the conjugate and the better of the two is reported -- lambda and conj(lambda) are the same
+        physical mode, which is the same reading as mpi_augmented_systems.md section 11's "compare
+        ``|omega|``". For a real eigenvector the two coincide.
+
+        Takes real arrays as well as complex ones, and not only for convenience: a real eigenvector
+        is the ordinary case for a fold or a pitchfork, and the two branches below then coincide.
+
+        Returns 0.0 if either vector is zero or they have different lengths, i.e. "tells us nothing"
+        rather than raising: the caller has to handle a changed mesh anyway.
+        """
+        a=numpy.asarray(a,dtype=numpy.complex128).ravel()
+        b=numpy.asarray(b,dtype=numpy.complex128).ravel()
+        if len(a)==0 or len(a)!=len(b):
+            return 0.0
+        na=float(numpy.linalg.norm(a)); nb=float(numpy.linalg.norm(b))
+        if not (na>0.0 and nb>0.0) or not numpy.isfinite(na) or not numpy.isfinite(nb):
+            return 0.0
+        direct=abs(complex(numpy.vdot(a,b)))
+        conjug=abs(complex(numpy.vdot(a,numpy.conjugate(b))))
+        return float(min(1.0,max(direct,conjug)/(na*nb)))
+
+    def _match_tracked_eigenvector(self,tracked:NPComplexArray,tolerance:float,neigen:int,
+                                   shift:"None | float | complex")->tuple[int,float]:
+        """Which of the eigenvectors just returned is the one being followed, and how sure we are.
+
+        Returns ``(index, overlap)``. The eigenvectors come back GLOBAL and identical on every rank
+        (measured: length == global ndof, same norm at 1, 2 and 3 ranks), so the inner products need
+        no reduction and every rank reaches the same answer by construction.
+
+        Raises when nothing in the returned set resembles the tracked mode, because that is exactly
+        the case the caller cannot paper over: a scan that keeps comparing a fixed INDEX across
+        eigensolves is then comparing two different modes and will report no crossing rather than a
+        missed one. Shift-invert returns the neigen eigenvalues nearest the shift, so a mode can
+        genuinely leave that window as the branch moves -- this does not say the mode stopped
+        existing, only that this scan can no longer see it, which is why the message says so.
+        """
+        current=self.get_last_eigenvectors()
+        if len(current)==0:
+            raise RuntimeError("Eigenvector tracking is on, but the eigensolve returned no eigenvectors to match against.")
+        overlaps=[self.eigenvector_overlap(tracked,v) for v in current]
+        best=int(numpy.argmax(overlaps))
+        if overlaps[best]<tolerance:
+            raise RuntimeError(
+                "Eigenvector tracking lost the mode it was following: the best overlap among the "
+                +str(len(current))+" returned eigenvectors is "+("%.3g"%overlaps[best])
+                +", below the tolerance "+("%.3g"%tolerance)+". Shift-invert returns only the "
+                +str(neigen)+" eigenvalues nearest the shift ("+str(shift)+"), so the mode has most "
+                "likely left that window rather than ceased to exist -- a scan that carried on here "
+                "would be comparing the real parts of two DIFFERENT modes and would report no "
+                "crossing. Raise neigen, move the shift towards the mode (a complex shift near "
+                "i*omega for a high-frequency Hopf), or lower eigenvector_overlap_tolerance if the "
+                "mode is genuinely deforming this fast.")
+        return best,float(overlaps[best])
+
+    def _bifurcation_bracket_target(self,bracket:"list[float]",retained:"list[int]")->float:
+        """The next parameter value to try, from a bracket that straddles the root.
+
+        ``bracket`` is ``[p_lo, f_lo, p_hi, f_hi]`` with ``f_lo*f_hi < 0``; ``retained`` is a
+        one-element list counting how many times in a row the SAME end survived, which is what turns
+        plain false position into the Illinois variant.
+
+        False position rather than bisection because the real part of an eigenvalue is close to
+        linear in the parameter near a crossing, so the secant lands near the root in one step. The
+        Illinois damping is not optional decoration: plain regula falsi retains the same end
+        repeatedly when the function is convex over the bracket, the retained end's ordinate never
+        updates, and the iteration creeps towards the root from one side with a shrinking step -- it
+        converges to a point that is NOT the root. That is precisely the failure this replaced:
+        measured on a Brusselator Hopf, the old code settled at B = 2.39063 with Re = +1.38e-3 and
+        stopped moving, against a root at 2.3875. Halving the stale ordinate forces the other end to
+        be taken and restores bracketing.
+        """
+        p_lo,f_lo,p_hi,f_hi=bracket
+        denom=f_hi-f_lo
+        if denom==0.0 or not numpy.isfinite(denom):
+            return 0.5*(p_lo+p_hi)
+        t=p_hi-f_hi*(p_hi-p_lo)/denom
+        # Keep the target strictly inside the bracket: a secant on noisy eigenvalues can land
+        # outside it, and a target outside a valid bracket throws the bracket away.
+        lo,hi=min(p_lo,p_hi),max(p_lo,p_hi)
+        margin=0.01*(hi-lo)
+        if not numpy.isfinite(t) or t<=lo+margin or t>=hi-margin:
+            t=0.5*(p_lo+p_hi)
+        return float(t)
+
+    def _bifurcation_update_bracket(self,bracket:"list[float]",retained:"list[int]",
+                                    p_new:float,f_new:float)->None:
+        """Put (p_new,f_new) into the bracket, keeping the end whose sign it does not share."""
+        p_lo,f_lo,p_hi,f_hi=bracket
+        if f_new*f_lo<0.0:
+            # the root is between lo and the new point: hi is replaced
+            bracket[2],bracket[3]=p_new,f_new
+            retained[0]=retained[0]+1 if retained[0]>0 else 1
+            if retained[0]>=2:
+                bracket[1]=f_lo*0.5     # Illinois: the stale end's ordinate is halved
+        else:
+            bracket[0],bracket[1]=p_new,f_new
+            retained[0]=retained[0]-1 if retained[0]<0 else -1
+            if retained[0]<=-2:
+                bracket[3]=f_hi*0.5
+
+    def find_bifurcation_via_eigenvalues(self, parameter:str | _pyoomph.GiNaC_GlobalParam, initstep:float, shift:None | float | complex=0, neigen:int=6, spatial_adapt:int=0, epsilon:float=1e-8, reset_arclength:bool=False, max_ds:float | Callable[[float], float] | None=None, stay_stable_file:str | None=None, before_eigensolving:Callable[[float], None] | None=None, do_solve:bool=True, azimuthal_m:int | list[int] | None=None, normal_mode_k:ExpressionNumOrNone=None, eigenindex:int=0, track_eigenvector:bool=False, eigenvector_overlap_tolerance:float=0.5):
         """
         Approximates a bifurcation point by bisecting on the basis of the eigenvalues.
         Must be called as a generator, e.g.
@@ -7245,6 +7830,8 @@ class Problem(_pyoomph.Problem):
 				azimuthal_m (Optional[Union[int,List[int]]]): The azimuthal mode number if you want to find azimuthal perturbations.
                 normal_mode_k: The wave number(s) for an additional direction in Cartesian coordinates. Defaults to None, i.e. the base mode.
 				eigenindex (int): The index of the eigenvalue to track. Defaults to 0, i.e. the one with the largest real part.
+				track_eigenvector (bool): Follow the MODE rather than the index. Off by default. Without it the scan compares ``evals[eigenindex]`` across eigensolves, and that index is a position in whatever the solver returned, not an identity: shift-invert returns the ``neigen`` eigenvalues nearest the shift, so as the branch moves the set itself changes and the same index can be a different mode. The scan then compares the real parts of two different modes and reports NO crossing, which looks like a correct negative. With this on, the eigenvector found at the start is matched against each new set by scale- and phase-invariant overlap (see :py:meth:`eigenvector_overlap`), the matched index is used instead of ``eigenindex``, and the scan STOPS with a message if nothing in the window resembles the tracked mode any more. It cannot make a negative result trustworthy -- a Hopf at large |omega| is outside a real shift's window whatever the bookkeeping -- it only stops a lost mode from being silently swapped for another.
+				eigenvector_overlap_tolerance (float): The overlap below which ``track_eigenvector`` declares the mode lost. Defaults to 0.5, i.e. the match must be better than an arbitrary direction.
 
         Yields:
 				param(float): The current parameter value.
@@ -7289,34 +7876,93 @@ class Problem(_pyoomph.Problem):
             else:
                 evals0, _ = self._solve_normal_mode_eigenproblem(neigen, azimuthal_m, shift=shift)
         self.invalidate_cached_mesh_data()
-        param0 = parameter.value
-        sign0 = evals0[eigenindex].real
-        if evals0[eigenindex].real > epsilon:
-            raise RuntimeError("Starting already with an unstable solution")
-        elif evals0[eigenindex].real >= -epsilon:
-            yield param0, evals0[eigenindex]
+        param0 = parameter.nondim_value
+        # The index of the mode being followed, in the set that produced evals0. Constant when
+        # track_eigenvector is off, re-matched every step when it is on.
+        idx0 = eigenindex
+        tracked_eigenvector:NPComplexArray | None = None
+        if track_eigenvector:
+            _ev0 = self.get_last_eigenvectors()
+            if len(_ev0) <= eigenindex:
+                raise RuntimeError("track_eigenvector needs the eigensolve to return eigenvectors; got "
+                                   +str(len(_ev0))+" for eigenindex "+str(eigenindex))
+            tracked_eigenvector = numpy.array(_ev0[eigenindex],dtype=numpy.complex128)
+        sign0 = evals0[idx0].real
+        if abs(evals0[idx0].real) < epsilon:
+            # Already there.
+            yield param0, evals0[idx0]
             return
+        if evals0[idx0].real > epsilon:
+            # Starting UNSTABLE used to be refused outright. Nothing in the search needs the start to
+            # be stable -- it needs the sign to CHANGE, and a sign change is as detectable from above
+            # the axis as from below, so a user who has walked past a bifurcation can march back to
+            # it instead of having to re-approach it from the stable side.
+            #
+            # stay_stable_file is the one thing that genuinely does need it: its contract is "save the
+            # state whenever this mode is stable, reload it when it goes unstable", and there is no
+            # stable state to save yet.
+            if stay_stable_file is not None:
+                raise RuntimeError(
+                    "find_bifurcation_via_eigenvalues was given stay_stable_file but the starting "
+                    "solution is already unstable (Re = "+str(evals0[idx0].real)+"), so there is no "
+                    "stable state to keep. Drop stay_stable_file to search from the unstable side.")
+            if not self.is_quiet():
+                print("Starting from an UNSTABLE solution (Re = "+str(evals0[idx0].real)
+                      +"); marching until the sign changes.")
         if stay_stable_file is not None:
             self.save_state(stay_stable_file,relative_to_output=True)
         ds = initstep
         firstSignChange = False
+        # [p_lo,f_lo,p_hi,f_hi] once a sign change has been seen, with f_lo*f_hi<0, plus the
+        # Illinois retention counter. Before that there is nothing to bracket and the loop marches.
+        bracket:"list[float] | None" = None
+        retained:"list[int]" = [0]
         if reset_arclength:
             self.reset_arc_length_parameters()
         while True:
             ds0 = ds
+            if bracket is not None:
+                # Bracketed: aim at a PARAMETER value, not at an arclength increment. The two are
+                # not interchangeable -- the parameter moves by (dparameter/ds)*ds -- and treating
+                # ds as a parameter step is the second half of what was wrong here: halving ds did
+                # not halve the parameter step, and the sign of ds does not by itself decide which
+                # way along the branch the step goes (Continuation_direction does).
+                target = self._bifurcation_bracket_target(bracket,retained)
+                dp = target - parameter.nondim_value
+                if do_solve:
+                    dpds = self.get_arc_length_parameter_derivative()
+                    if abs(dpds) > 1e-12 and numpy.isfinite(dpds):
+                        ds = dp/dpds
+                    else:
+                        # dparameter/ds has collapsed: the branch is turning in this parameter, so no
+                        # arclength step can be aimed at a parameter value. Fall back to halving.
+                        ds = 0.5*ds0
+                else:
+                    ds = dp
             if do_solve:
                 if callable(max_ds_func):
-                    max_ds=max_ds_func(parameter.value)
-                    max_ds=abs(max_ds)
+                    # float() is not cosmetic: callable() narrowing over a
+                    # float | Callable | None union leaves pyright with "object | float" for the
+                    # call's result, and the two blocks cannot be hoisted into one because they
+                    # evaluate max_ds_func at DIFFERENT parameter values -- before the arclength
+                    # step here, after the parameter has already moved in the branch below.
+                    max_ds=abs(float(max_ds_func(parameter.nondim_value)))
                     print("MAX DS SET TO",max_ds)
                 assert not callable(max_ds)
-                ds = self.arclength_continuation(parameter, ds,max_ds=max_ds)
+                # max_ds must not clip a bracketed step: it is there to stop the MARCH overshooting,
+                # and inside the bracket the step is already as small as the bracket.
+                ds = self.arclength_continuation(parameter, ds,
+                                                 max_ds=None if bracket is not None else max_ds)
                 self.invalidate_cached_mesh_data()
             else:
-                parameter.value=parameter.value+ds
+                parameter.nondim_value=parameter.nondim_value+ds
                 if callable(max_ds_func):
-                    max_ds=max_ds_func(parameter.value)
-                    max_ds=abs(max_ds)
+                    # float() is not cosmetic: callable() narrowing over a
+                    # float | Callable | None union leaves pyright with "object | float" for the
+                    # call's result, and the two blocks cannot be hoisted into one because they
+                    # evaluate max_ds_func at DIFFERENT parameter values -- before the arclength
+                    # step here, after the parameter has already moved in the branch below.
+                    max_ds=abs(float(max_ds_func(parameter.nondim_value)))
                     print("MAX DS SET TO",max_ds)
                 assert not callable(max_ds)
                 # Enlarge the step while marching towards the first sign change. This used to be
@@ -7324,7 +7970,7 @@ class Problem(_pyoomph.Problem):
                 # the initial step all the way to the bifurcation -- 89 steps of 200 for the m=3
                 # mode of the Rayleigh-Benard tutorial. Once the sign has changed we are bisecting
                 # the bracket and must not grow anymore, otherwise the halving below is undone.
-                if not firstSignChange:
+                if not firstSignChange and bracket is None:
                     dsnew=abs(1.5*ds)
                     if max_ds is not None:
                         dsnew=min(dsnew,max_ds)
@@ -7349,37 +7995,76 @@ class Problem(_pyoomph.Problem):
                 else:
                     evals1,_=self._solve_normal_mode_eigenproblem(neigen, azimuthal_m, shift=shift)
             self.invalidate_cached_mesh_data()
-            param1 = parameter.value
-            if abs(evals1[eigenindex].real) < epsilon:
-                yield param1, evals1[eigenindex]
+            param1 = parameter.nondim_value
+            idx1 = eigenindex
+            if track_eigenvector:
+                assert tracked_eigenvector is not None
+                newvecs = self.get_last_eigenvectors()
+                if len(newvecs) and len(newvecs[0]) != len(tracked_eigenvector):
+                    # The mesh changed under us (spatial_adapt>0), so the two vectors do not live in
+                    # the same space and the overlap would be meaningless. Re-seed from eigenindex
+                    # rather than guess; one step of the old behaviour is the honest cost.
+                    if not self.is_quiet():
+                        print("track_eigenvector: ndof changed from "+str(len(tracked_eigenvector))+" to "
+                              +str(len(newvecs[0]))+", re-seeding the tracked mode from eigenindex "
+                              +str(eigenindex)+" for this step")
+                    idx1 = eigenindex
+                else:
+                    idx1,_overlap = self._match_tracked_eigenvector(
+                        tracked_eigenvector, eigenvector_overlap_tolerance, neigen, shift)
+                tracked_eigenvector = numpy.array(self.get_last_eigenvectors()[idx1],dtype=numpy.complex128)
+            if abs(evals1[idx1].real) < epsilon:
+                yield param1, evals1[idx1]
                 return
-            sign = evals1[eigenindex].real
+            sign = evals1[idx1].real
             if sign * sign0 < 0:
-                if (stay_stable_file is not None) and evals1[eigenindex].real > epsilon:
+                if (stay_stable_file is not None) and evals1[idx1].real > epsilon:
                     self.load_state(stay_stable_file, relative_to_output=True)
                     self.invalidate_cached_mesh_data()
                     self.reset_arc_length_parameters()
                     # find the intersection with zero by linear approximation
                     # eigenval=(evals1[0].real-evals0[0].real)/(param1-param0)*(p-param0)+evals0[0].real
-                    ds=-evals0[eigenindex].real*(param1-param0)/(evals1[eigenindex].real-evals0[eigenindex].real)
+                    #
+                    # This is a PARAMETER delta, and the loop hands it to arclength_continuation as
+                    # ds, which is an ARCLENGTH. They are the same number only while dparameter/ds is
+                    # 1 at that handover, and what guarantees it is the reset_arc_length_parameters()
+                    # immediately above: Parameter_derivative goes to 1 and Dof_derivative is
+                    # emptied, so the step afterwards moves the parameter by exactly ds (measured on
+                    # a Brusselator Hopf: dB/ds = 1 to every digit).
+                    #
+                    # Whether that reset is doing anything depends on continuation_data_in_states:
+                    #   False (default) -- load_state restores no tangent, dparameter/ds is already 1
+                    #                      when the reload returns, and the reset is redundant;
+                    #   True            -- load_state restores the real tangent (0.7071 on that
+                    #                      problem) and the reset is the ONLY thing putting it back.
+                    #
+                    # So the reset cannot be dropped as dead code on the strength of the default
+                    # configuration, and the delta must not be "converted" with the post-reload
+                    # dparameter/ds either: ds = dp/0.7071 with the parameter then moving by ds
+                    # overshoots the target by 41%. tests/test_bifurcation_scan.py asserts
+                    # dparameter/ds at the handover in BOTH configurations, because a test of the
+                    # default alone passes with the reset deleted.
+                    ds=-evals0[idx0].real*(param1-param0)/(evals1[idx1].real-evals0[idx0].real)
                     continue
 
                 firstSignChange = True
-                # Bisect the bracket [param0,param1], which is |ds0| wide. ds itself must not be
-                # used here: it has already been enlarged for the next march step, so stepping
-                # back by half of it would overshoot backwards past param0.
-                dsmagn = abs(ds0)
-                ds = -0.5 * dsmagn * (-1 if ds < 0 else 1)
+            if bracket is None:
+                if sign * sign0 < 0:
+                    # First straddle: [param0,param1] contains the root. From here the search is a
+                    # bracketed root-find on the parameter, which is what the old code only
+                    # approximated -- it kept no bracket at all, just the last sign and a ds it
+                    # rescaled, so it converged to a fixed point of its own recursion rather than to
+                    # the root.
+                    bracket = [param0, evals0[idx0].real, param1, sign]
+                    retained = [0]
             else:
-                if firstSignChange:
-                    dsmagn = max(abs(ds), abs(ds0))
-                    ds = dsmagn * (-1 if ds < 0 else 1)
-                    ds = ds0 - 0.5 * ds
-            yield param1, evals1[eigenindex]
-            if (stay_stable_file is not None) and evals1[eigenindex].real<epsilon:
+                self._bifurcation_update_bracket(bracket, retained, param1, sign)
+            yield param1, evals1[idx1]
+            if (stay_stable_file is not None) and evals1[idx1].real<epsilon:
                 self.save_state(stay_stable_file, relative_to_output=True)
             sign0 = sign
             evals0=evals1
+            idx0=idx1
             param0=param1
 
     def set_max_refinement_level(self,level:int,do_adapt:bool=True):
@@ -7768,7 +8453,7 @@ class Problem(_pyoomph.Problem):
             raise RuntimeError("The normal form of this "+str(kind)+" bifurcation carries no branch "
                                "predictor, so there is no prediction for where the other branch goes")
 
-        p0=float(param.value)
+        p0=float(param.nondim_value)
         self.deactivate_bifurcation_tracking()
         self.reset_arc_length_parameters()
         # AFTER deactivating: while tracking is active the dof vector is the augmented one and could not
@@ -7808,7 +8493,7 @@ class Problem(_pyoomph.Problem):
                 if du.size!=base.size:
                     raise RuntimeError("The branch predictor returned {:d} values for {:d} degrees of "
                                        "freedom".format(du.size,base.size))
-                param.value=p0+dp
+                param.nondim_value=p0+dp
                 self.set_current_dofs(base+du)
                 failed=False
                 try:
@@ -7823,7 +8508,7 @@ class Problem(_pyoomph.Problem):
                 # hook - and a rank that took `continue` while the others carried on deadlocks at the
                 # next collective instead of failing, which is how B6 of
                 # dev_docs/mpi_augmented_systems.md cost a 600 s hang. Every other break and continue
-                # in this ladder is driven by rank-identical data: param.value is Python-side, the
+                # in this ladder is driven by rank-identical data: param.nondim_value is Python-side, the
                 # dof accessors gather and scatter by global equation number, and the dot product
                 # below runs on vectors that are identical on every rank.
                 from .mpi import get_mpi_nproc,get_mpi_any
@@ -7862,7 +8547,7 @@ class Problem(_pyoomph.Problem):
                 break
 
         if landed is None:
-            param.value=p0
+            param.nondim_value=p0
             self.set_current_dofs(base)
             if not quiet:
                 print("Could not step onto the other branch: {:d} predicted points tried, from an "
@@ -8133,9 +8818,9 @@ class Problem(_pyoomph.Problem):
             
             if self.warn_about_unused_global_parameters and not self._is_global_parameter_used(parameter):
                 if self.warn_about_unused_global_parameters=="error":
-                    raise RuntimeError("Bifurcation tracking in the global parameter '" + parameter + "', which is used in the problem. This may lead to unexpected behaviour. Set <Problem>.warn_about_unused_global_parameters to False to suppress this error.")
+                    raise RuntimeError("Bifurcation tracking in the global parameter '" + parameter + "', which is NOT used in the problem. This may lead to unexpected behaviour. Set <Problem>.warn_about_unused_global_parameters to False to suppress this error.")
                 else:
-                    print("WARNING: Bifurcation tracking in the global parameter '" + parameter + "', which is used in the problem. This may lead to unexpected behaviour. Set <Problem>.warn_about_unused_global_parameters to False to suppress this warning.")
+                    print("WARNING: Bifurcation tracking in the global parameter '" + parameter + "', which is NOT used in the problem. This may lead to unexpected behaviour. Set <Problem>.warn_about_unused_global_parameters to False to suppress this warning.")
             if not self.is_quiet():
                 print("Bifurcation tracking activated for "+parameter)
         if self.is_distributed():
@@ -8237,7 +8922,7 @@ class Problem(_pyoomph.Problem):
 
             # First, we get all equations which must be zero for the base state and on the eigenvector
           
-            must_reapply_bcs=self._equation_system._before_eigen_solve(self.get_eigen_solver(), azimuthal_mode)
+            must_reapply_bcs=self._agreed_must_reassign_eqs(self._equation_system._before_eigen_solve(self.get_eigen_solver(), azimuthal_mode))
           
             if must_reapply_bcs:
                 self.reapply_boundary_conditions() # Equation numbering might have been changed. Update it here!
@@ -8292,7 +8977,7 @@ class Problem(_pyoomph.Problem):
                     omega = 0
 
             # First, we get all equations which must be zero for the base state and on the eigenvector
-            must_reapply_bcs=self._equation_system._before_eigen_solve(self.get_eigen_solver(), normal_k=cartesian_wavenumber_k) #type:ignore
+            must_reapply_bcs=self._agreed_must_reassign_eqs(self._equation_system._before_eigen_solve(self.get_eigen_solver(), normal_k=cartesian_wavenumber_k)) #type:ignore
             if must_reapply_bcs:
                 self.reapply_boundary_conditions() # Equation numbering might have been changed. Update it here!
                 self.reapply_boundary_conditions()
@@ -8436,14 +9121,14 @@ class Problem(_pyoomph.Problem):
         
         param=self._bifurcation_tracking_parameter_name
         parameter=self.get_global_parameter(param)
-        pvalue=self.get_global_parameter(param).value
+        pvalue=self.get_global_parameter(param).nondim_value
         # Deactivate the bifurcation tracking
         self.deactivate_bifurcation_tracking()
         self.timestepper.make_steady()
         #self.solve()
         # Get the Lyapunov coefficient
         if dparam is not None and orbit_amplitude is not None:
-            parameter.value+=dparam
+            parameter.nondim_value+=dparam
             # +-1, like the dlam the Lyapunov coefficient returns in the other branch. It is only
             # consumed by the parameter step below, which this branch has already taken, but a 0 here
             # meant the two branches disagreed about what `sign` is.
@@ -8467,7 +9152,7 @@ class Problem(_pyoomph.Problem):
             print("AL",al,"QR MAGNITUDE",numpy.linalg.norm(qR+1j*qI))
             if dparam:
                 eps=numpy.sqrt(abs(dparam))
-            parameter.value+=-eps**2*sign
+            parameter.nondim_value+=-eps**2*sign
             amplitude=2*eps*al*amplitude_factor
             param_step=-eps**2*sign
         u0=self.get_current_dofs()[0]
@@ -8490,7 +9175,7 @@ class Problem(_pyoomph.Problem):
         self.set_current_dofs(history_dofs[0])
         self.activate_periodic_orbit_handler(T,history_dofs[1:],mode,order=order,GL_order=GL_order,T_constraint=T_constraint)
         history_dofs.append(history_dofs[0])
-        res=PeriodicOrbit(self,mode,lyap_coeff,param,omega,pvalue,parameter.value,al,order,GL_order,T_constraint)
+        res=PeriodicOrbit(self,mode,lyap_coeff,param,omega,pvalue,parameter.nondim_value,al,order,GL_order,T_constraint)
         ncnt:int | None=None
         avg_dists0:float | None=None
         if check_collapse_to_stationary:
@@ -8952,11 +9637,11 @@ class Problem(_pyoomph.Problem):
         # azimuthal/normal-mode tracker reads the very same global parameter when it assembles its
         # eigen rows, so hard-coding 0 here would silently retune the tracked bifurcation to m=0.
         # Restore what was set on entry instead (which is 0 in the untracked case, as before).
-        mode_value_on_entry=param.value
+        mode_value_on_entry=param.nondim_value
         try:
             return self._solve_normal_mode_eigenproblem_impl(n,param,vlist,azimuthal_m,shift,quiet,filter,report_accuracy,target,v0,sort,ncv,tracking)
         finally:
-            param.value=mode_value_on_entry
+            param.nondim_value=mode_value_on_entry
 
     def _solve_normal_mode_eigenproblem_impl(self,n:int,param:"_pyoomph.GiNaC_GlobalParam",vlist:"list[int] | tuple[int] | int | list[float] | tuple[float] | float",azimuthal_m:list[int] | tuple[int] | int | None,shift:float | complex | None,quiet:bool,filter:Callable[[complex], bool] | None,report_accuracy:bool,target:complex | None,v0:NPFloatArray | NPComplexArray | None,sort:bool,ncv:int | None,tracking:bool)->tuple[NPComplexArray,NPComplexArray]:
         if isinstance(vlist,(list,tuple)):
@@ -8976,10 +9661,10 @@ class Problem(_pyoomph.Problem):
             # tests/test_azimuthal_mode_list.py.
             nonzero=[ms for ms in vlist if ms!=0]
             if nonzero:
-                param.value=nonzero[0]
+                param.nondim_value=nonzero[0]
                 self.actions_before_eigen_solve(must_not_renumber=tracking)
             for ms in vlist:
-                param.value = ms
+                param.nondim_value = ms
                 self.actions_before_eigen_solve(must_not_renumber=tracking)
                 self._solve_eigenproblem_helper(n, shift,quiet=True,filter=filter,report_accuracy=report_accuracy,target=target,v0=v0,sort=sort,ncv=ncv)
                 if len(alleigenvals)==0:
@@ -9023,7 +9708,7 @@ class Problem(_pyoomph.Problem):
                     m=minfo[i]
                     print("Eigenvalue [m="+str(m)+"]", i, ":", l)
         else:
-            param.value = vlist
+            param.nondim_value = vlist
             self.actions_before_eigen_solve(must_not_renumber=tracking)
             self._solve_eigenproblem_helper(n, shift,filter=filter,report_accuracy=report_accuracy,target=target,v0=v0,sort=sort,ncv=ncv)
             if azimuthal_m is not None:
@@ -9032,9 +9717,33 @@ class Problem(_pyoomph.Problem):
                 self._last_eigenvalues_k=numpy.array([vlist]*len(self.get_last_eigenvalues()),dtype=numpy.float64) #type:ignore
         return self._last_eigenvalues, self._last_eigenvectors
 
+    def _agreed_must_reassign_eqs(self,local:bool)->bool:
+        """Whether the equations must be renumbered, answered the same way on every rank.
+
+        ``_before_stationary_or_transient_solve`` / ``_before_eigen_solve`` walk THIS rank's equations
+        and flip THIS rank's Dirichlet activation flags, so their verdict is rank-local. An
+        AxisymmetryBC sitting on an interface that a rank holds no element of has nothing to flip and
+        answers False while the other ranks answer True - and the verdict gates
+        reapply_boundary_conditions(), i.e. assign_eqn_numbers() and its MPI_Alltoall. A rank that
+        answers differently therefore does not renumber differently, it DEADLOCKS the others.
+
+        Fixed on the way past the two defects that DID hang both rising_bubble
+        tutorials under --distribute (:py:meth:`_agreed_adapt_counts` and
+        _BaseOutputter.mesh_is_partitioned), rather than observed failing itself - it is the same shape
+        and the consequence is the same deadlock, so it is not worth leaving in place to find out.
+        See dev_docs/distributed_tutorial_failures.md.
+
+        OR rather than AND: a rank that changed a pinning has to be followed by all of them, and
+        renumbering when nothing changed only costs time.
+        """
+        if get_mpi_nproc()<=1:
+            return bool(local)
+        from .mpi import get_mpi_any
+        return bool(get_mpi_any(bool(local)))
+
     # will be called when a stationary solve is tried after a transient solve or when solving for the first time
     def actions_before_stationary_solve(self,force_reassign_eqs:bool=False):
-        must_reassign_eqs=self._equation_system._before_stationary_or_transient_solve(stationary=True) 
+        must_reassign_eqs=self._agreed_must_reassign_eqs(self._equation_system._before_stationary_or_transient_solve(stationary=True))
         if must_reassign_eqs or force_reassign_eqs:
             self.reapply_boundary_conditions()
             self.relink_external_data()
@@ -9044,7 +9753,7 @@ class Problem(_pyoomph.Problem):
 
     # will be called when a transient solve is tried after a stationary solve or when solving for the first time
     def actions_before_transient_solve(self,force_reassign_eqs:bool=False):
-        must_reassign_eqs = self._equation_system._before_stationary_or_transient_solve(stationary=False) 
+        must_reassign_eqs = self._agreed_must_reassign_eqs(self._equation_system._before_stationary_or_transient_solve(stationary=False))
         if must_reassign_eqs or force_reassign_eqs:
             self.reapply_boundary_conditions()
             self.relink_external_data()
@@ -9080,7 +9789,7 @@ class Problem(_pyoomph.Problem):
         # returning anything wrong. Removing the restore below fails tests/test_eigen_during_tracking.py
         # ::test_refusals with exactly that crash.
         snapshot=self._dirichlet_activation_snapshot() if must_not_renumber else None
-        must_reassign_eqs = self._equation_system._before_eigen_solve(self.get_eigen_solver(),eigen_m,eigen_k)
+        must_reassign_eqs = self._agreed_must_reassign_eqs(self._equation_system._before_eigen_solve(self.get_eigen_solver(),eigen_m,eigen_k))
         #print("MUST REASSIGN IS",must_reassign_eqs,eigen_m,eigen_k)
         #exit()
         if must_not_renumber and (must_reassign_eqs or force_reassign_eqs):
@@ -10472,7 +11181,7 @@ Patrick E. Farrell, Ásgeir Birkisson & Simon W. Funke, https://arxiv.org/pdf/14
                 perform_interpolation()
                 if not self.is_quiet():
                     print("Remeshing adaption:", s, "of", num_adapt)
-                nref, nunref = self._adapt()
+                nref, nunref = self._agreed_adapt_counts(*self._adapt())
                 if nref == 0 and nunref == 0:
                     no_need_to_reassign = True
                     break
@@ -10803,7 +11512,7 @@ Patrick E. Farrell, Ásgeir Birkisson & Simon W. Funke, https://arxiv.org/pdf/14
         for ngpar in range(numgpars):
             gparname = state.string_data(lambda: gpars[ngpar], lambda s: state.assert_equal(s, gpars[ngpar]))
             gp = self.get_global_parameter(gparname)
-            gp.value = state.float_data(lambda: gp.value, lambda v: v)
+            gp.nondim_value = state.float_data(lambda: gp.nondim_value, lambda v: v)
 
 
 
@@ -11260,6 +11969,40 @@ Patrick E. Farrell, Ásgeir Birkisson & Simon W. Funke, https://arxiv.org/pdf/14
             for mesh,val in saved:
                 mesh.min_permitted_error=val
             self.desired_ndof=saved_desired_ndof
+
+    @contextlib.contextmanager
+    def steady_time_steppers(self):
+        """Make every time stepper steady for the duration of the block, then restore exactly what
+        was found.
+
+        Use it whenever a stationary residual, Jacobian or mass matrix is wanted out of a problem
+        that may be transient::
+
+            with problem.steady_time_steppers():
+                R,J=problem.assemble_jacobian(with_residual=True)
+
+        Only the steppers that were *not* already steady are undone on the way out, so the blocks
+        nest and a block inside an already-stationary computation does not turn the problem unsteady
+        on its way out. The restore also runs when the block raises, which hand-written
+        ``make_steady()``/``undo_make_steady()`` pairs tend not to.
+
+        Note that a bare ``make_steady()`` or ``undo_make_steady()`` elsewhere in pyoomph is usually
+        a deliberate *state transition* rather than a scope - the problem is meant to come out
+        steady, or unsteady, and stay that way - so not every such pair belongs in a ``with`` block.
+
+        What this cannot protect against: a stationary ``solve()`` makes the time steppers steady and
+        undoes them inside oomph-lib, so a Jacobian assembled *after* such a solve carries the
+        ``w0*M`` term whatever this does. Assemble inside the block, not after the solve.
+        """
+        was_steady=[self.time_stepper_pt(i).is_steady() for i in range(self.ntime_stepper())]
+        for i in range(len(was_steady)):
+            self.time_stepper_pt(i).make_steady()
+        try:
+            yield self
+        finally:
+            for i,was in enumerate(was_steady):
+                if not was:
+                    self.time_stepper_pt(i).undo_make_steady()
 
     @contextlib.contextmanager
     def _temporary_newton_settings(self,**overrides:Any):

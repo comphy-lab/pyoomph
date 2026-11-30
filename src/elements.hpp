@@ -459,6 +459,9 @@ namespace pyoomph
     // which shapes (psi, dpsi, hang info, ...) the generated code actually requires, before the
     // integration loop starts.
     virtual void prepare_shape_buffer_for_integration(const JITFuncSpec_RequiredShapes_FiniteElement_t &required_shapes, unsigned int flag);
+    // Invalidates the per-element nodal position cache of fill_shape_info_at_s (elements_shapeinfo.cpp)
+    // and makes this element its owner. Called by prepare_shape_buffer_for_integration.
+    void __reset_position_cache() const;
     // Fills in element-size-related entries (e.g. element diameter) of the shape buffer that are
     // needed by the generated code but do not depend on the integration point.
     virtual void fill_shape_info_element_sizes(const JITFuncSpec_RequiredShapes_FiniteElement_t &required, JITShapeInfo_t *shape_info, unsigned flag, unsigned history_index = 0) const;
@@ -974,6 +977,11 @@ namespace pyoomph
     // For macro-element-based (structured) meshes: projects/attaches nodes to their position on the
     // underlying macro element geometry, used e.g. for curved boundary representation.
     virtual void map_nodes_on_macro_element();
+    // Where the macro element places node ni, if it places it at all (false for a hanging node and
+    // for the T-family, which has no macro mapping yet). The predicate map_nodes_on_macro_element()
+    // and Mesh::freeze_lagrangian_on_macro_mapped_nodes() must agree on, hence shared rather than
+    // inlined twice.
+    bool macro_position_of_node(unsigned ni, oomph::Vector<double> &r);
     // Re-apply the macro map to this element's nodes after a build that discarded it (see the
     // definition: oomph's solid build overwrites node positions with the FE interpolation).
     void reapply_macro_element_positions();

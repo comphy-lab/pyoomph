@@ -1,0 +1,85 @@
+{
+ "_about": "Reference numbers for Temporal_ODEs/custom_math_dimensional_tennis.py, regenerated with citools/test_all_tutorial_scripts.py --update-validation. What is checked, and why each tolerance is what it is, lives in citools/tutorial_validation/specs.py.",
+ "finalstate:ball.txt": {
+  "columns": [
+   "time[s]",
+   "x[m]",
+   "xdot[m/s]",
+   "bottom_position_in_m",
+   "top_position_in_m"
+  ],
+  "file": "custom_math_dimensional_tennis/ball.txt",
+  "kind": "finalstate",
+  "nrows": 461,
+  "reduce": true,
+  "stats": {
+   "bottom_position_in_m": {
+    "l2": 214.7091055358389,
+    "max": -10.0,
+    "mean": -10.0,
+    "min": -10.0,
+    "n": 461,
+    "n_finite": 461
+   },
+   "time[s]": {
+    "l2": 248.21857840225996,
+    "max": 20.000000994562715,
+    "mean": 9.977268181043508,
+    "min": 0.0,
+    "n": 461,
+    "n_finite": 461
+   },
+   "top_position_in_m": {
+    "l2": 214.7091055358389,
+    "max": 10.0,
+    "mean": 10.0,
+    "min": 10.0,
+    "n": 461,
+    "n_finite": 461
+   },
+   "x[m]": {
+    "l2": 211.18505424667185,
+    "max": 11.092622622010568,
+    "mean": 0.7806989193381125,
+    "min": -10.545529230222012,
+    "n": 461,
+    "n_finite": 461
+   },
+   "xdot[m/s]": {
+    "l2": 178.3678654582455,
+    "max": 10.00000000000005,
+    "mean": -0.149470521606779,
+    "min": -9.981088978826191,
+    "n": 461,
+    "n_finite": 461
+   }
+  }
+ },
+ "fingerprint::0": {
+  "kind": "fingerprint",
+  "record": {
+   "distributed": false,
+   "dofs": {
+    "ball/x": {
+     "l2": 4.956452457323576,
+     "max": 4.956452457323576,
+     "mean": 4.956452457323576,
+     "min": 4.956452457323576,
+     "n": 1
+    },
+    "ball/xdot": {
+     "l2": 9.89670081310565,
+     "max": -9.89670081310565,
+     "mean": -9.89670081310565,
+     "min": -9.89670081310565,
+     "n": 1
+    }
+   },
+   "eigenvalues": [],
+   "mpi_size": 1,
+   "ndof": 2,
+   "params": {},
+   "time": 20.000000994562715
+  }
+ }
+}

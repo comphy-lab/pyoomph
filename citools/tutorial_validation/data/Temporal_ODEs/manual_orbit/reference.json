@@ -1,0 +1,46 @@
+{
+ "_about": "Reference numbers for Temporal_ODEs/manual_orbit.py, regenerated with citools/test_all_tutorial_scripts.py --update-validation. What is checked, and why each tolerance is what it is, lives in citools/tutorial_validation/specs.py.",
+ "fingerprint::0": {
+  "kind": "fingerprint",
+  "record": {
+   "distributed": false,
+   "dofs": {
+    "(not described)": {
+     "l2": 299.29153012030116,
+     "max": 30.240712382948292,
+     "mean": 3.348608906665761,
+     "min": -16.10842926961776,
+     "n": 727
+    },
+    "lorenz/x": {
+     "l2": 3.2415235279484813,
+     "max": -3.2415235279484813,
+     "mean": -3.2415235279484813,
+     "min": -3.2415235279484813,
+     "n": 1
+    },
+    "lorenz/y": {
+     "l2": 0.1403229247738686,
+     "max": -0.1403229247738686,
+     "mean": -0.1403229247738686,
+     "min": -0.1403229247738686,
+     "n": 1
+    },
+    "lorenz/z": {
+     "l2": 20.328221047819845,
+     "max": 20.328221047819845,
+     "mean": 20.328221047819845,
+     "min": 20.328221047819845,
+     "n": 1
+    }
+   },
+   "eigenvalues": [],
+   "mpi_size": 1,
+   "ndof": 730,
+   "params": {
+    "rho": 19.952627695118803
+   },
+   "time": 60.0000001249996
+  }
+ }
+}

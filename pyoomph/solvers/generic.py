@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 #  @file
-#  @author Christian Diddens <c.diddens@utwente.nl>
-#  @author Duarte Rocha <d.rocha@utwente.nl>
-#  @author Maxim de Wildt <m.dewildt@utwente.nl>
+#  @author Christian Diddens
+#  @author Duarte Rocha
+#  @author Maxim de Wildt
 #
 #  @section LICENSE
 #
@@ -29,6 +29,7 @@ from __future__ import annotations
  
 from ..meshes.mesh import AnyMesh, ODEStorageMesh
 from ..typings import *
+import contextlib
 import numpy
 import os
 import weakref
@@ -63,6 +64,54 @@ class SolverError(RuntimeError):
 	"""
 
 DefaultMatrixType:TypeAlias=scipy.sparse.csr_matrix # spelled as an alias: a bare assignment is a variable, which cannot be used in an annotation
+
+
+def zero_csr_rows(A:DefaultMatrixType,rows:"NPAnyIntArray",first_row:int=0)->DefaultMatrixType:
+	"""Return a copy of ``A`` with the given GLOBAL rows zeroed, explicit zeros pruned.
+
+	``A`` may be a row block: ``first_row`` is the global index of its first row, and rows outside
+	``[first_row, first_row+A.shape[0])`` are ignored -- they belong to whichever rank owns them, and
+	that rank zeroes them itself.
+
+	This replaces the ``scipy.sparse.spdiags(mask) @ A`` idiom. Not for speed: a diagonal times a
+	matrix is a sparse-sparse PRODUCT, which on a row-distributed matrix needs the other ranks'
+	rows, whereas scaling a row is purely local. One operation that works unchanged on a row block
+	is worth more here than the one-liner it replaces (dev_docs/mpi_augmented_systems.md Part II).
+
+	The ``eliminate_zeros()`` is what makes it bitwise identical to the product, pattern included:
+	scipy's sparse product prunes every explicit zero in the result, not only the ones it created.
+	Note what that means for the CALLER -- the pattern of the result depends on the VALUES of A, so
+	it can move between two assemblies of the same system. See dev_docs/structural_assembly.md
+	section 6.5; it is why a border block must be built structurally dense instead.
+	"""
+	out=A.tocsr().copy()
+	nrow_local=out.shape[0]
+	local=numpy.asarray(rows,dtype=numpy.int64)-first_row
+	local=local[(local>=0)&(local<nrow_local)]
+	if len(local):
+		starts=out.indptr[local] #type:ignore
+		ends=out.indptr[local+1] #type:ignore
+		for s,e in zip(starts,ends):
+			out.data[s:e]=0.0 #type:ignore
+	out.eliminate_zeros()
+	return out
+
+
+def csr_rows_to_identity(A:DefaultMatrixType,rows:"NPAnyIntArray",first_row:int=0)->DefaultMatrixType:
+	"""``zero_csr_rows()`` plus 1.0 on those rows' diagonal, i.e. the row becomes delta_ij.
+
+	The diagonal is added rather than multiplied in, for the same reason: a matrix plus a diagonal
+	is row-local, so each rank can do its own rows with no communication.
+	"""
+	out=zero_csr_rows(A,rows,first_row)
+	glob=numpy.asarray(rows,dtype=numpy.int64)
+	glob=numpy.unique(glob[(glob-first_row>=0)&(glob-first_row<out.shape[0])])
+	# Built from the owned rows explicitly rather than from a full-length diagonal array: no entry is
+	# created for a row this block does not own, and none is created with the value zero.
+	ident=scipy.sparse.csr_matrix((numpy.ones(len(glob)),(glob-first_row,glob)),shape=out.shape)
+	return (out+ident).tocsr()
+
+
 _TypeGenericLASolver=TypeVar("_TypeGenericLASolver",bound=type["GenericLinearSystemSolver"])
 _TypeGenericEigenSolver=TypeVar("_TypeGenericEigenSolver",bound=type["GenericEigenSolver"])
 
@@ -191,6 +240,11 @@ class GenericLinearSystemSolver:
 		#: Which of the two is the right place is not a matter of taste: the post-processing reduces,
 		#: and a reduction inside a rank-0-only branch deadlocks.
 		self._suppress_newton_step_postprocessing:bool=False
+		#: Set while solve_serial()/solve_distributed() is being driven with a matrix that is NOT the
+		#: problem's Jacobian - see _solving_foreign_matrix(), which is the only thing that should set
+		#: it. The symmetry proof the solvers switch on is a statement about the JACOBIAN, so it says
+		#: nothing at all about such a matrix, and acting on it there is a silently wrong answer.
+		self._foreign_matrix_solve:bool=False
 
 	def _custom_solve_routine_active(self)->bool:
 		"""Is a custom assembler installed that wants to drive the solve itself?
@@ -238,8 +292,50 @@ class GenericLinearSystemSolver:
 		if self._custom_solve_routine_active():
 			ca=self.problem._custom_assembler #type:ignore
 			assert ca is not None
-			return ca.custom_solve_routine(solve_fn,b)
+			# first_row/reduce_dot go THROUGH the hook: an implementation that reduces over the
+			# increment needs them, and dropping them here is a wrong answer rather than an error.
+			return ca.custom_solve_routine(solve_fn,b,first_row=first_row,reduce_dot=reduce_dot)
 		return self._postprocess_newton_step(solve_fn(b),first_row=first_row,reduce_dot=reduce_dot)
+
+	@contextlib.contextmanager
+	def _solving_foreign_matrix(self)->"Iterator[None]":
+		"""Drive solve_serial()/solve_distributed() with a matrix that is NOT the problem's Jacobian.
+
+		Wrap EVERY such call pair (the op_flag==1 factorisation and the op_flag==2 back-substitutions
+		that belong to it) in this. Several utilities assemble their own system in Python and hand it to
+		the backend through the same entry point the Newton solve uses - the Python-built distributed
+		entry points below, PeriodicDrivingResponse's bordered frequency-response system, Halley's
+		method's J-dJdU/2 - and the backends ask _use_symmetric_factorisation_now() there, which proves
+		something about the JACOBIAN and nothing about the matrix actually passed.
+
+		That is not a missed optimisation but a wrong answer: on a problem whose Jacobian is proven
+		symmetric, an unsymmetric Python-built matrix was factorised as real symmetric indefinite,
+		which DISCARDS its lower triangle (pardiso.py takes sp.triu of it) and returns the solution of
+		the symmetrised matrix with nothing raised and nothing warned. Measured on a 3x3 system: 4.2 %
+		off the true solution and identical to the symmetrised one to 1e-16. A bordered system is the
+		worst case, because a normalisation row and a parameter column make it unsymmetric BY
+		CONSTRUCTION even when the base Jacobian is symmetric. See
+		tests/test_foreign_matrix_symmetry.py.
+
+		The flag rather than a per-backend fix because all four backends that act on the decision
+		(pardiso mtype -2, mumps sym=2, accelerate ldlt_sbk, petsc MAT_SYMMETRIC) go through that one
+		method, so one gate covers them at once and a fifth backend is covered before it is written.
+		PETSc's own override of the Python-built entry points never consults the decision - it builds a
+		separate _aux_ KSP with a plain LU - so its ANSWER is unaffected either way. It enters the gate
+		all the same, through PETSCSolver._recording_a_foreign_matrix_solve(): last_symmetry_decision is
+		written only by _use_symmetric_factorisation_now(), so a path that never calls the predicate
+		leaves the attribute describing the previous Newton solve instead of the foreign one.
+
+		Re-entrant, and try/finally: solve_serial() raises (a SolverError on a failed factorisation is
+		routine), and leaving the flag set would then silently cost the symmetric factorisation of
+		every Newton solve that follows.
+		"""
+		was=self._foreign_matrix_solve
+		self._foreign_matrix_solve=True
+		try:
+			yield
+		finally:
+			self._foreign_matrix_solve=was
 
 	def _use_symmetric_factorisation_now(self)->bool:
 		"""Per-solve decision whether the matrix about to be factorised is proven symmetric.
@@ -247,6 +343,11 @@ class GenericLinearSystemSolver:
 		Never cached: the same problem flips between symmetric and not when a bifurcation tracker or
 		custom assembler is (de)activated, so backends must ask again at every op_flag==1.
 		"""
+		# Checked before exploit_proven_symmetry, because this one is not a preference: the proof below
+		# is about the Jacobian and the matrix being factorised is not it. See _solving_foreign_matrix.
+		if self._foreign_matrix_solve:
+			self.last_symmetry_decision,self.last_symmetry_decision_reason=False,"the matrix being solved is not the problem's Jacobian, so its symmetry is unproven"
+			return False
 		if not self.exploit_proven_symmetry:
 			self.last_symmetry_decision,self.last_symmetry_decision_reason=False,"disabled by exploit_proven_symmetry=False"
 			return False
@@ -577,9 +678,55 @@ class GenericLinearSystemSolver:
 		# fails loudly rather than silently against these factors -- see _note_external_serial_solve.
 		self._note_external_serial_solve()
 		sol=numpy.array(b_g,dtype=numpy.float64,copy=True)
-		self.solve_serial(1,ntot,mat_g.nnz,1,mat_g.data,mat_g.indices,mat_g.indptr,sol,0,1)
-		self.solve_serial(2,ntot,mat_g.nnz,1,mat_g.data,mat_g.indices,mat_g.indptr,sol,0,1)
+		# The matrix is the CALLER's, not the Jacobian, so the symmetry proof must not reach it --
+		# _solving_foreign_matrix() explains what that silently cost before.
+		with self._solving_foreign_matrix():
+			self.solve_serial(1,ntot,mat_g.nnz,1,mat_g.data,mat_g.indices,mat_g.indptr,sol,0,1)
+			self.solve_serial(2,ntot,mat_g.nnz,1,mat_g.data,mat_g.indices,mat_g.indptr,sol,0,1)
 		return numpy.ascontiguousarray(sol[first_row:first_row+nrow_local])
+
+	def solve_python_built_distributed_many(self,ntot:int,nrow_local:int,first_row:int,mat_local:"Any",b_locals:"Sequence[NPFloatArray]")->"List[NPFloatArray]":
+		"""Solve ``A x = b`` for SEVERAL right-hand sides against ONE factorisation of the same A.
+
+		Same contract as :py:meth:`solve_python_built_distributed` per right-hand side, and collective
+		in the same way: every rank calls it with the same ``ntot`` and the same NUMBER of right-hand
+		sides, in the same order.
+
+		This exists because the replicating default below is the one place where calling the
+		single-right-hand-side entry point in a loop is not merely slower but asymptotically wrong
+		about what the caller asked for: it would gather and refactorise the same matrix once per
+		right-hand side. A Lyapunov spectrum asks for k of them against one matrix, and that used to
+		be a hand-rolled ``solve_serial(1,...)`` followed by k times ``solve_serial(2,...)``, which is
+		the cost this keeps. A backend whose single solve already reuses its factorisation across
+		calls -- PETSc, via the pattern digest on its auxiliary slot -- overrides this with a loop.
+		"""
+		from ..generic.mpi import get_mpi_nproc,mpi_allgather_square_csr,mpi_allgather_vector
+		b_locals=list(b_locals)
+		mat_g=mpi_allgather_square_csr(ntot,first_row,nrow_local,mat_local,
+									   context="replicating a Python-built system on every rank").tocsr()
+		if get_mpi_nproc()>1:
+			self._report_replicated_python_solve_once(ntot)
+		self._note_external_serial_solve()
+		out:"List[NPFloatArray]"=[]
+		factorised=False
+		# Around the WHOLE loop, not around each solve: the one factorisation inside it is the call that
+		# takes the symmetry decision, and the back-substitutions read what it decided. The matrix is
+		# the caller's own, so the Jacobian's symmetry proof says nothing about it -- see
+		# _solving_foreign_matrix(). The collective gather inside the loop is unaffected: the flag is
+		# plain local state on this rank's solver and every rank sets it identically.
+		with self._solving_foreign_matrix():
+			for b_local in b_locals:
+				b_g=mpi_allgather_vector(ntot,first_row,nrow_local,b_local,
+										 context="replicating a Python-built right-hand side on every rank")
+				sol=numpy.array(b_g,dtype=numpy.float64,copy=True)
+				if not factorised:
+					# op_flag 1 ONCE. The gather of each right-hand side still has to happen per solve --
+					# it is a different vector -- but the factorisation does not.
+					self.solve_serial(1,ntot,mat_g.nnz,1,mat_g.data,mat_g.indices,mat_g.indptr,sol,0,1)
+					factorised=True
+				self.solve_serial(2,ntot,mat_g.nnz,1,mat_g.data,mat_g.indices,mat_g.indptr,sol,0,1)
+				out.append(numpy.ascontiguousarray(sol[first_row:first_row+nrow_local]))
+		return out
 
 	_replicated_python_solve_reported:bool=False
 
@@ -860,15 +1007,12 @@ class EigenMatrixSetDofsToZero(EigenMatrixManipulatorBase):
 
 	def apply_on_J_and_M(self,solver:"GenericEigenSolver",J:DefaultMatrixType,M:DefaultMatrixType) -> tuple[DefaultMatrixType, DefaultMatrixType]:
 		self.zeromap=self._resolve_zeromap()
-		#print("GOING TO SET TO ZERO",self.zeromap)
-		N=J.shape[0]
-		Adiag=numpy.ones(N)
-		Adiag[numpy.array(sorted(list(self.zeromap)),dtype=numpy.int64)] = 0.0
-		Bdiag=1-Adiag
-		A=scipy.sparse.spdiags(Adiag, [0], N, N).tocsr()
-		B=scipy.sparse.spdiags(Bdiag, [0], N, N).tocsr()
-		J=A@J+B # Set removed rows to delta_ij
-		M=A@M # Set removed rows to zero
+		# The same two row operations apply_on_distributed_J_and_M() expresses as zeroRows(diag=1.0)
+		# and zeroRows(diag=0.0); sharing the helpers keeps the scipy and PETSc routes describing one
+		# constraint rather than two. Bitwise identical to the diag(mask) @ J + diag(1-mask) it replaces.
+		rows=numpy.array(sorted(self.zeromap),dtype=numpy.int64)
+		J=csr_rows_to_identity(J,rows) # Set removed rows to delta_ij
+		M=zero_csr_rows(M,rows) # Set removed rows to zero
 		return J,M
 		
 

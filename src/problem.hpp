@@ -39,6 +39,13 @@ The main author may be contacted at c.diddens@utwente.nl
 
 #include "hessian_tensor.hpp"
 
+// Only ever held by pointer here (DofAugmentations::vector_blocks), so a declaration is enough and
+// double_vector_with_halo.h stays out of every translation unit that includes this header.
+namespace oomph
+{
+  class DoubleVectorWithHaloEntries;
+}
+
 namespace pyoomph
 {
 
@@ -46,7 +53,7 @@ namespace pyoomph
   class Problem;
   class FiniteElementCode;
   class CCompiler;
-  class AugmentedDofDistributionHelper; // src/bifurcation.hpp, held by BaseDofDistributionScope
+  class AugmentedDofDistributionHelper; // src/bifurcation.hpp, held by BaseDofDistributionScope and DofAugmentations
 
   // enum FieldSpace {C1=1, C2=2};
 
@@ -166,6 +173,15 @@ namespace pyoomph
   // and exposed to Python via GiNaC_GlobalParam). Holds the actual double value and its global index
   // within the Problem's parameter list; the value itself is what oomph-lib's continuation/parameter
   // machinery takes a pointer to (via value()).
+  //
+  // A parameter may carry a physical Unit (default 1, i.e. dimensionless). The stored double is then
+  // the value expressed IN THAT UNIT, and it is still the raw number the generated code reads and
+  // oomph-lib continues on - the unit is multiplied in on the Python side, where a wrapper becomes an
+  // Expression (GiNaCFromGlobalParam, src/nanobind/expressions.cpp), so that a dimensional parameter
+  // appears in a residual as `unit*leaf` and rides the ordinary nondimensionalisation. The unit
+  // therefore also fixes the SCALE the parameter is expanded with: unit=1*pico*liter expands to
+  // 1e-15*meter^3 times the leaf, not to a litre with a 1e12-larger number. See
+  // dev_docs/dimensional_global_parameters.md.
   class GlobalParameterDescriptor
   {
   protected:
@@ -174,6 +190,7 @@ namespace pyoomph
     Problem *problem;
     double Value;
     bool positive=false; // If true, the parameter is restricted to non-negative values (enforced on write, e.g. from Python)
+    GiNaC::ex Unit=GiNaC::ex(1); // The physical unit of this parameter; 1 means dimensionless
   public:
     GlobalParameterDescriptor(Problem *p, const std::string &n, const unsigned int &gi) : name(n), global_index(gi), problem(p), Value(0.0) {}
     const std::string &get_name() const { return name; }
@@ -185,6 +202,17 @@ namespace pyoomph
     void set_analytic_derivative(bool active); // Toggle whether derivatives w.r.t. this parameter are obtained analytically (from the generated code) or by finite differences
     bool get_analytic_derivative();
     Problem *get_problem() { return problem; }
+    const GiNaC::ex &get_unit() const { return Unit; }
+    bool has_unit() const { return !Unit.is_equal(GiNaC::ex(1)); }
+    // Canonicalises u (merging the base units into a single factor, as Problem.set_scaling does) and
+    // stores it. Throws if u is not a plain number times base units, or if a different unit is already
+    // set - a parameter's unit cannot change, since the generated code has baked its numeric factor in.
+    void set_unit(const GiNaC::ex &u);
+    // v, which may be dimensional, expressed in units of this parameter's unit. Throws if v does not
+    // have this parameter's dimension.
+    double nondimensionalise(const GiNaC::ex &v) const;
+    // The inverse: a raw number turned back into a dimensional expression.
+    GiNaC::ex dimensionalise(const double &raw) const { return raw * Unit; }
   };
 
   // Buffer used to pass a custom (user/Python-supplied) residual vector and Jacobian matrix (CSR) into
@@ -198,10 +226,24 @@ namespace pyoomph
       std::vector<double> residuals;
       oomph::Vector<double> Jvals;
       oomph::Vector<int> Jcolumn_index,Jrow_start;
+      // Which rows of the global system the arrays above describe. Unset (Nrow_local==0 with
+      // Declared_rows false) means "the whole thing, indexed 0..n-1", which is what a Python
+      // assembler written before the distributed path returns and what every serial one returns.
+      // Declared, it is this rank's block, and the copy into oomph's vector/matrix then VALIDATES it
+      // against the caller's distribution rather than slicing: a block that does not match is a
+      // mistake worth a message, not something to paper over.
+      bool Declared_rows=false;
+      unsigned First_row=0,Nrow_local=0,Nrow_global=0;
    public:
       bool require_jacobian() const {return Require_jacobian;}
       void set_custom_residuals(const std::vector<double> & r) {residuals=r;}
       void set_custom_jacobian(const std::vector<double> & Jv, const std::vector<int> & col_index,const std::vector<int> & row_start);
+      void set_row_distribution(unsigned first_row,unsigned nrow_local,unsigned nrow_global)
+        {Declared_rows=true;First_row=first_row;Nrow_local=nrow_local;Nrow_global=nrow_global;}
+      bool has_declared_rows() const {return Declared_rows;}
+      unsigned declared_first_row() const {return First_row;}
+      unsigned declared_nrow_local() const {return Nrow_local;}
+      unsigned declared_nrow_global() const {return Nrow_global;}
       std::string get_parameter_name() const {return dparameter;}
       CustomResJacInformation(bool req_J,std::string parameter_name) : Require_jacobian(req_J), dparameter(parameter_name) {}
   };
@@ -217,16 +259,35 @@ namespace pyoomph
       Problem * problem;
       std::vector<unsigned> types,split_offsets; // Per-entry type tag and offset (in the augmented dof block) used to reconstruct split()
       unsigned total_length; // Total number of augmented dofs added so far
+      // Staging only: the values Python registered, at FULL GLOBAL length, before the layout exists.
+      // add_augmented_dofs() moves each of them into one of vector_blocks below and clears this.
       std::vector<std::vector<double>> augmented_vectors;
       std::vector<double> augmented_scalars;
       std::vector<std::string> augmented_parameters;
       bool finalized;
+      // The dof bookkeeping, shared with the C++ trackers of bifurcation.cpp. A POINTER because
+      // AugmentedDofDistributionHelper is only forward-declared here (it lives in bifurcation.hpp,
+      // which includes this header). Owned; created in Problem::add_augmented_dofs().
+      AugmentedDofDistributionHelper *helper = NULL;
+      // One per registered vector block, each built on the BASE dof distribution: the owned rows when
+      // distributed, all of them otherwise. Individually allocated and held by pointer because
+      // Dof_pt stores the address of every entry -- a std::vector of them would invalidate all of it
+      // the first time it reallocated. Owned.
+      std::vector<oomph::DoubleVectorWithHaloEntries*> vector_blocks;
     public:
       DofAugmentations(Problem * _problem);
+      ~DofAugmentations();
       unsigned add_vector(const std::vector<double> & v); // Registers a vector of augmented dofs, returns its offset
       unsigned add_scalar(const double & s); // Registers a single augmented scalar dof, returns its offset
       unsigned add_parameter(std::string); // Registers a global parameter as an augmented dof, returns its offset
       std::vector<std::vector<double>> split(unsigned startindex,int endindex); // Splits the augmented part of the dof vector back into the individually registered pieces
+      AugmentedDofDistributionHelper *dof_distribution_helper() { return helper; }
+      void release_distribution(); // Restores the base dof distribution and drops the helper
+      // Every registered scalar unknown and augmented global parameter, by address. Under
+      // --distribute these live on rank 0 ALONE, so after a Newton update only rank 0 has the new
+      // value and the others must be told; see synchronise_scalars().
+      void collect_scalar_pointers(std::vector<double*> &out);
+      void synchronise_scalars(); // Broadcast those from rank 0. No-op unless distributed.
 
   };
 
@@ -708,6 +769,15 @@ namespace pyoomph
     // If true, we do it the oomph-lib way (remove dofs of Dirichlet). If false, all Dirichlets are kept as dofs and the system is manipulated afterwards
     // (note: completely pinned fields without any weak formulation (usually helper field, e.g. references for normalized arclength etc) are always removed from the dofs, independent of this setting)
     bool dirichlets_by_removing_from_dof_vector=true;
+    // Only with !dirichlets_by_removing_from_dof_vector: whether remove_dirichlets_by_matrix_manipulation
+    // leaves the Dirichlet dofs' COLUMNS in place, i.e. the coupling block J_fd of the free equations to the
+    // prescribed values. The Newton step is the same either way - the constrained rows force dU_d = 0, so
+    // the column multiplies zero - but the matrix is no longer symmetric, and J_fd is exactly what a
+    // boundary-value sensitivity needs: with it, the adjoint's Dirichlet entries ARE the gradient with
+    // respect to the prescribed values. See dev_docs/dirichlet_parameter_derivative.md.
+    bool keep_dirichlet_columns=false;
+    // Global parameter indices already warned about by add_Dirichlet_parameter_derivative.
+    std::set<unsigned> dirichlet_dparameter_warned;
 
     // ON by default. It was opt-in while the pattern was the full element-connectivity one (which cost
     // up to +35% nonzeros on weakly coupled multi-physics); pruning it by the code generator's field
@@ -1103,6 +1173,20 @@ namespace pyoomph
     // numbering has been assigned and before anything reads it.
     void reorder_global_eqn_numbers(oomph::Vector<double *> &dof_pt) override;
 
+    bool get_keep_Dirichlet_columns() const { return keep_dirichlet_columns; }
+    void set_keep_Dirichlet_columns(bool v) { keep_dirichlet_columns = v; }
+    // d(Dirichlet value)/d(parameter) of every dof a Dirichlet condition prescribes, by global equation
+    // number (this rank's dofs and halos alike). The three flags are agreed across ranks: whether the
+    // dependence exists at all, whether some of it lands on a PINNED dof - which is where the default
+    // dof-removal strategy loses it - and whether a condition depends on the parameter in a way the code
+    // generator could not differentiate. Collective.
+    void get_Dirichlet_parameter_derivative(double *parameter_pt, std::map<unsigned long, double> &by_eqn, bool &any, bool &on_pinned_dofs, bool &unavailable);
+    // Adds the part of dR/dp that the Dirichlet conditions carry to an already assembled (and, in the
+    // matrix-manipulation strategy, already manipulated) dR/dp. Exact with dof removal off; with dof
+    // removal on - the default - the part cannot be represented and this warns instead. Collective.
+    void add_Dirichlet_parameter_derivative(double *parameter_pt, oomph::DoubleVector &result);
+    // The warning half of the above alone, for paths that assemble dR/dp without going through it.
+    void warn_if_Dirichlet_parameter_derivative_is_lost(double *parameter_pt);
     bool are_Dirichlets_by_removing_from_dof_vector() const { return dirichlets_by_removing_from_dof_vector; }
     // Switches between the two Dirichlet-enforcement strategies (see dirichlets_by_removing_from_dof_vector); no-op if unchanged
     void set_Dirichlets_by_removing_from_dof_vector(bool v) {
@@ -1508,6 +1592,13 @@ namespace pyoomph
     bool residual_scale_hook_active = false;
     virtual double get_residual_scale_factor() { return 1.0; }
     void apply_residual_scale_factor(oomph::DoubleVector &residuals); // Multiplies residuals in place by get_residual_scale_factor()
+    // The custom-assembler (use_custom_residual_jacobian) handoff. A Python assembler returns the
+    // WHOLE system, indexed 0..ndof-1, while the caller has already built the vector/matrix on the
+    // linear solver's distribution - which under mpirun is a row block, and not even the same
+    // partition as the dof distribution. These copy only the caller's rows; serially the block is
+    // everything, so nothing changes there. See dev_docs/mpi_augmented_systems.md B2.
+    void copy_custom_residuals_into(const std::vector<double> &src, oomph::DoubleVector &dest, const CustomResJacInformation &info);
+    void build_custom_jacobian(CustomResJacInformation &info, oomph::CRDoubleMatrix &jacobian);
     std::vector<double> get_local_dof_values(); // This rank's block of the dof vector (the values Dof_pt points at); NOT gathered, unlike get_current_dofs()
     #ifdef OOMPH_HAS_MPI
     using oomph::Problem::actions_before_distribute;
@@ -1531,6 +1622,40 @@ namespace pyoomph
     void set_arc_length_parameter_derivative(double dp) { Parameter_derivative=dp; }
     void set_arc_length_theta_sqr(double thetasqr) {Theta_squared=thetasqr;}
     double get_arc_length_theta_sqr() {return Theta_squared;}
+    // The WHOLE of what oomph's reset_arc_length_parameters() throws away, as one snapshot, so that
+    // a caller which has to reset (activate_bifurcation_tracking does, unconditionally) can put the
+    // continuation state back afterwards instead of losing it.
+    //
+    // Fixed order, and one vector rather than six accessors, because the point is that these six
+    // travel TOGETHER: restoring the tangent without Theta_squared leaves a tangent that does not
+    // satisfy the arclength constraint in the metric now in force (measured 3.7e-5 off under an l2
+    // inner product), and restoring it without Continuation_direction can send the next step back
+    // down the branch it just came up. Dof_derivative/Dof_current are NOT here -- they are already
+    // carried by get/update_dof_vectors_for_continuation, which has to handle the distributed
+    // gather/scatter.
+    //
+    // All six are protected members of oomph::Problem, reachable here because this class derives
+    // from it; no oomph patch is involved.
+    std::vector<double> get_arclength_state()
+    {
+      return {Theta_squared,
+              static_cast<double>(Sign_of_jacobian),
+              Continuation_direction,
+              Parameter_derivative,
+              First_jacobian_sign_change ? 1.0 : 0.0,
+              Arc_length_step_taken ? 1.0 : 0.0};
+    }
+    void set_arclength_state(const std::vector<double> &st)
+    {
+      if (st.size() != 6)
+        throw_runtime_error("An arclength state snapshot has 6 entries, got " + std::to_string(st.size()));
+      Theta_squared = st[0];
+      Sign_of_jacobian = static_cast<int>(st[1]);
+      Continuation_direction = st[2];
+      Parameter_derivative = st[3];
+      First_jacobian_sign_change = (st[4] != 0.0);
+      Arc_length_step_taken = (st[5] != 0.0);
+    }
     // Sets up the augmented (bordered) system for tracking a bifurcation of the given typus ("fold","pitchfork","hopf","azimuthal",...)
     // in parameter param, starting from the eigenvector(s) eigenv1/eigenv2 (real/imaginary parts) and, for
     // Hopf-like bifurcations, angular frequency omega.
@@ -1542,6 +1667,24 @@ namespace pyoomph
     void reset_augmented_dof_vector_to_nonaugmented(); // Discards any augmentation (bifurcation tracking, arclength, custom) dofs and returns to the plain physical dof vector
     void add_augmented_dofs(DofAugmentations &aug); // Appends the dofs registered in aug to the problem's dof vector
     DofAugmentations * create_dof_augmentation() {return new DofAugmentations(this);}
+    // The DofAugmentations whose dofs are currently in Dof_pt, or NULL. Not owned -- the Python object
+    // owns itself; this is only how the problem finds the distribution it has to put back.
+    DofAugmentations *active_augmentation = NULL;
+    // Installed while a Python augmentation is active, for the sole purpose of hooking
+    // AssemblyHandler::synchronise() -- which oomph calls at the end of Problem::synchronise_all_dofs,
+    // i.e. after every Newton update. Owned. See the class comment in problem.cpp.
+    oomph::AssemblyHandler *python_augmentation_sync_handler = NULL;
+    // The dof bookkeeping of whatever augmented system is installed: a C++ tracker's (through its
+    // AugmentedSparsityProvider) or a Python DofAugmentations'. NULL when the problem is unaugmented.
+    // BaseDofDistributionScope must ask HERE rather than only the assembly handler: a Python augmentation
+    // leaves the DEFAULT handler installed, so a handler-only lookup reports "no helper" and
+    // get_base_dof_distribution_info() then describes the AUGMENTED layout.
+    AugmentedDofDistributionHelper *augmented_dof_distribution_helper();
+    // The installed augmentation's naive->augmented equation table, or empty when there is none or it
+    // is not distributed (which the caller reads as the identity). The naive numbering is the
+    // historical [base | block | block | scalar] one, i.e. base row g of block k is naive
+    // k*nbase + g, with the scalars after the blocks.
+    std::vector<unsigned long> get_augmented_eqn_table();
     void start_orbit_tracking(const std::vector<std::vector<double>> &history, const double &T,int bspline_order,int gl_order,std::vector<double> knots,unsigned T_constraint_mode); // Sets up periodic-orbit tracking from an initial guessed history (time series of dof snapshots) with period T, represented via B-splines
     void after_bifurcation_tracking_step(); // Post-processing hook called after each continuation step while bifurcation tracking is active (e.g. to renormalize the eigenvector)
     double &global_parameter(const std::string &n); // Reference to the value() of the named global parameter (creating it if necessary)
@@ -1737,7 +1880,9 @@ namespace pyoomph
     // contributions/parameters in a single elemental loop, to avoid redundant element traversals when
     // multiple quantities are needed at once (e.g. by the Python-side continuation/bifurcation code).
     // Results are returned via the output parameters (data/csrdata for dense/sparse pieces, ndof, return_indices).
-    void assemble_multiassembly(std::vector<std::string> what,std::vector<std::string> contributions,std::vector<std::string> params,std::vector<std::vector<double>> & hessian_vectors,std::vector<unsigned> & hessian_vector_indices,std::vector<std::vector<double>> & data,std::vector<std::vector<int>> &csrdata,unsigned & ndof,std::vector<int> & return_indices);
+    // ndof is the GLOBAL number of base equations; nrow_local/first_row describe which block of them
+    // the returned data covers (everything, serially). Column indices are global in both cases.
+    void assemble_multiassembly(std::vector<std::string> what,std::vector<std::string> contributions,std::vector<std::string> params,std::vector<std::vector<double>> & hessian_vectors,std::vector<unsigned> & hessian_vector_indices,std::vector<std::vector<double>> & data,std::vector<std::vector<int>> &csrdata,unsigned & ndof,std::vector<int> & return_indices,unsigned & nrow_local,unsigned & first_row);
 
   };
 
