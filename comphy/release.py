@@ -266,10 +266,16 @@ def validate_evidence(sync: dict[str, Any], verification: dict[str, Any],
     actual_wheel_hash = sha256_file(wheel)
     if verification.get("wheel_sha256") != actual_wheel_hash:
         raise ReleaseError("wheel SHA-256 does not match the verification receipt")
+    # The candidate merges the develop revision the mirror may publish. When the
+    # workflow gate holds the mirror back, "after" is a later upstream commit that
+    # this release does not contain, so it must not be recorded as the source.
     upstream_sha = validate_sha(
-        str(sync.get("mirrors", {}).get("develop", {}).get("after", "")),
+        str(sync.get("mirrors", {}).get("develop", {}).get("publish", "")),
         "upstream develop SHA",
     )
+    if (sync.get("status") == "candidate"
+            and sync.get("candidate_ref") != f"sync/upstream-{comphy_sha[:12]}-{upstream_sha[:12]}"):
+        raise ReleaseError("sync candidate ref does not name the merged upstream develop SHA")
     return {"comphy_sha": comphy_sha, "upstream_sha": upstream_sha,
             "wheel_sha256": actual_wheel_hash}
 

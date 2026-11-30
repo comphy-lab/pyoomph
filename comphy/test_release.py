@@ -54,7 +54,7 @@ def successful_evidence(wheel: Path) -> tuple[dict, dict]:
         "comphy_sha": COMPHY,
         "candidate_sha": CANDIDATE,
         "candidate_ref": f"sync/upstream-{COMPHY[:12]}-{UPSTREAM[:12]}",
-        "mirrors": {"develop": {"before": UPSTREAM, "after": UPSTREAM}},
+        "mirrors": {"develop": {"before": UPSTREAM, "after": UPSTREAM, "publish": UPSTREAM}},
     }
     verification = {
         "schema": "comphy-pyoomph-verification-v1",
@@ -301,6 +301,24 @@ class ReleaseValidationTests(unittest.TestCase):
             ):
                 sync, verification = successful_evidence(wheel)
                 mutate()
+                with self.subTest(label=label), self.assertRaises(release.ReleaseError):
+                    release.validate_evidence(sync, verification, CANDIDATE, wheel, successful_run())
+
+    def test_evidence_records_the_merged_not_the_gated_upstream_sha(self):
+        with tempfile.TemporaryDirectory() as raw:
+            wheel = Path(raw) / "pyoomph.whl"
+            wheel.write_bytes(b"wheel")
+            sync, verification = successful_evidence(wheel)
+            sync["mirrors"]["develop"]["after"] = "4" * 40
+            source = release.validate_evidence(sync, verification, CANDIDATE, wheel, successful_run())
+            self.assertEqual(source["upstream_sha"], UPSTREAM)
+            for label, mutate in (
+                ("ref names another upstream",
+                 lambda report: report["mirrors"]["develop"].update(publish="4" * 40)),
+                ("publish missing", lambda report: report["mirrors"]["develop"].pop("publish")),
+            ):
+                sync, verification = successful_evidence(wheel)
+                mutate(sync)
                 with self.subTest(label=label), self.assertRaises(release.ReleaseError):
                     release.validate_evidence(sync, verification, CANDIDATE, wheel, successful_run())
 
