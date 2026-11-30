@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -14,6 +15,23 @@ import sys
 import tempfile
 import time
 from datetime import datetime, timezone
+
+
+# Passed pytest cases the regressions stage must report: one each for remeshing RSS,
+# remeshing lifetime, state-file continuation and Taylor--Culick restart, plus four
+# ODE temporal-error-weight cases (#24). comphy/release.py checks the same count.
+EXPECTED_REGRESSION_PASSES = 8
+_PASSED = re.compile(r"(?:^|\s)(\d+) passed(?:[,\s]|$)")
+_NOT_RUN = re.compile(r"\d+ (?:skipped|deselected|xfailed|xpassed)")
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def regression_summary_is_complete(stdout: str) -> bool:
+    """True only when every selected regression ran and passed."""
+    stdout = _ANSI.sub("", stdout)
+    passed = _PASSED.search(stdout)
+    return (passed is not None and int(passed.group(1)) == EXPECTED_REGRESSION_PASSES
+            and _NOT_RUN.search(stdout) is None)
 
 
 def _run(command: list[str], *, cwd: Path, timeout: int) -> dict:
@@ -143,6 +161,7 @@ def main() -> int:
                 "test_remeshing_rss.py",
                 "taylor_culick_case.py",
                 "test_taylor_culick_restart.py",
+                "test_ode_temporal_error_weights.py",
             ):
                 shutil.copy2(control_root / "comphy" / "tests" / name, staged / name)
             for name in ("test_state_file_restart.py", "test_remeshing_leaks.py"):
@@ -153,17 +172,20 @@ def main() -> int:
                 "tests/test_remeshing_leaks.py::test_remeshed_problem_is_not_leaked[via_recreation]",
                 "tests/test_state_file_restart.py::test_restart_reproduces_the_state_and_the_continuation[superlu-0.0-transient]",
                 "tests/test_taylor_culick_restart.py",
+                "tests/test_ode_temporal_error_weights.py",
             ]
             tests = _run(
-                [str(python), "-I", "-m", "pytest", "-q", "-ra", "-s", "--durations=10", *selections],
+                [str(python), "-I", "-m", "pytest", "-q", "-ra", "--color=no", "-s", "--durations=10", *selections],
                 cwd=work,
                 timeout=600,
             )
             report["stages"].append({"name": "regressions", **tests})
             if tests["exit_code"]:
                 raise RuntimeError("one or more CoMPhy regressions failed")
-            if " passed" not in tests["stdout"] or " skipped" in tests["stdout"]:
-                raise RuntimeError("regression selection did not produce an unskipped passing suite")
+            if not regression_summary_is_complete(tests["stdout"]):
+                raise RuntimeError(f"regression selection did not report exactly "
+                                   f"{EXPECTED_REGRESSION_PASSES} passed tests with none "
+                                   "skipped or deselected")
 
         report["cleanup"] = {"complete": not Path(raw_work).exists(), "path": raw_work}
         if not report["cleanup"]["complete"]:

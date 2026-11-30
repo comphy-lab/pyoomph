@@ -13,9 +13,10 @@ import unittest
 from unittest import mock
 
 try:
-    from . import release
+    from . import release, verify
 except ImportError:  # Support ``python comphy/test_release.py``.
     import release
+    import verify
 
 
 CANDIDATE = "a" * 40
@@ -71,7 +72,7 @@ def successful_evidence(wheel: Path) -> tuple[dict, dict]:
             {
                 "name": "regressions",
                 "exit_code": 0,
-                "stdout": "4 passed in 12.34s\n",
+                "stdout": "8 passed in 12.34s\n",
                 "stderr": "",
             },
         ],
@@ -331,11 +332,23 @@ class ReleaseValidationTests(unittest.TestCase):
                 ("failed", lambda report: report["stages"][-1].update(exit_code=1)),
                 ("skipped", lambda report: report["stages"][-1].update(stdout="6 passed, 1 skipped")),
                 ("no pass count", lambda report: report["stages"][-1].update(stdout="completed")),
+                ("pre-#24 selection", lambda report: report["stages"][-1].update(stdout="4 passed in 9.87s")),
+                ("deselected", lambda report: report["stages"][-1].update(stdout="8 passed, 1 deselected")),
             ):
                 sync, verification = successful_evidence(wheel)
                 change(verification)
                 with self.subTest(label=label), self.assertRaises(release.ReleaseError):
                     release.validate_evidence(sync, verification, CANDIDATE, wheel, successful_run())
+
+    def test_runner_and_release_require_the_same_complete_regression_summary(self):
+        self.assertEqual(verify.EXPECTED_REGRESSION_PASSES, release.EXPECTED_REGRESSION_PASSES)
+        self.assertTrue(verify.regression_summary_is_complete("8 passed in 12.34s\n"))
+        coloured = "\x1b[32m\x1b[1m8 passed\x1b[0m\x1b[32m in 12.34s\x1b[0m\n"
+        self.assertTrue(verify.regression_summary_is_complete(coloured))
+        for summary in ("7 passed, 1 deselected in 9.1s", "8 passed, 1 deselected",
+                        "7 passed, 1 skipped", "4 passed in 9.87s", "completed"):
+            with self.subTest(summary=summary):
+                self.assertFalse(verify.regression_summary_is_complete(summary))
 
     def test_stale_candidate_is_not_promotable(self):
         fake = FakeGitHub()

@@ -26,6 +26,11 @@ SCHEMA = "comphy-pyoomph-release-v1"
 API_VERSION = "2026-03-10"
 TAG_PATTERN = re.compile(r"comphy-(\d{4})\.(\d{2})\.(\d{2})\.([1-9]\d*)\Z")
 SHA_PATTERN = re.compile(r"[0-9a-f]{40}\Z")
+# Passed pytest cases the regressions stage of comphy/verify.py must report (it
+# defines the same constant; comphy/test_release.py asserts they agree): one
+# each for remeshing RSS, remeshing lifetime, state-file continuation and planar
+# Taylor--Culick restart, plus four ODE temporal-error-weight cases (#24).
+EXPECTED_REGRESSION_PASSES = 8
 REQUIRED_STAGES = {
     "create_environment", "install_candidate", "doctor", "regressions"
 }
@@ -259,10 +264,12 @@ def validate_evidence(sync: dict[str, Any], verification: dict[str, Any],
         raise ReleaseError("verification is missing required stages: " + ", ".join(sorted(missing)))
     if any(by_name[name].get("exit_code") != 0 for name in REQUIRED_STAGES):
         raise ReleaseError("one or more required verification stages did not exit zero")
-    regression = by_name["regressions"].get("stdout", "")
+    regression = re.sub(r"\x1b\[[0-9;]*m", "", by_name["regressions"].get("stdout", ""))
     passed = re.search(r"(?:^|\s)(\d+) passed(?:[,\s]|$)", regression)
-    if not passed or int(passed.group(1)) != 4 or re.search(r"\d+ skipped", regression):
-        raise ReleaseError("verification must record exactly four passed, unskipped tests")
+    if (not passed or int(passed.group(1)) != EXPECTED_REGRESSION_PASSES
+            or re.search(r"\d+ (?:skipped|deselected|xfailed|xpassed)", regression)):
+        raise ReleaseError(f"verification must record exactly {EXPECTED_REGRESSION_PASSES} "
+                           "passed tests with none skipped or deselected")
     actual_wheel_hash = sha256_file(wheel)
     if verification.get("wheel_sha256") != actual_wheel_hash:
         raise ReleaseError("wheel SHA-256 does not match the verification receipt")
@@ -324,8 +331,9 @@ Tested CoMPhy snapshot of pyoomph.
 - Wheel SHA-256: `{wheel_hash}`
 - Build: Ubuntu 24.04, Python 3.13, OpenMPI 4, `PYOOMPH_USE_MPI=ON`
 
-The bounded verification covers four serial software regressions: remeshing RSS,
-remeshing lifetime, state-file continuation, and planar Taylor--Culick restart.
+The bounded verification covers five serial software regressions: remeshing RSS,
+remeshing lifetime, state-file continuation, planar Taylor--Culick restart, and
+per-variable temporal error weights of ODE unknowns.
 MPI availability is checked at import, but distributed MPI correctness, scaling,
 other platforms, numerical convergence, and campaign-level scientific validity
 are outside this release's evidence.
