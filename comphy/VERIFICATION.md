@@ -40,7 +40,7 @@ environment. `PYTHONPATH` is removed and all Python probes use isolated mode.
 
 ## Drive and assertions
 
-The selected suite has four gates and a ten-minute execution timeout:
+The selected suite has five gates and a ten-minute execution timeout:
 
 1. `comphy/tests/test_remeshing_rss.py` rebuilds the same roughly 1,000-element
    C2 mesh four warm-up times and twelve measured times. Each measured rebuild
@@ -62,6 +62,17 @@ The selected suite has four gates and a ten-minute execution timeout:
    and degrees of freedom within `1e-10` and `1e-9`, respectively. The case is
    adapted with attribution from `comphy-lab/taylor-culick-fem` commit
    `bb3695d12626bcb9996768aa727b93e0e5e964ed`.
+5. `comphy/tests/test_ode_temporal_error_weights.py` integrates two decoupled
+   ODEs adaptively with a `TemporalErrorEstimator` that weights only one of
+   them, in both declaration orders. The weighted variable must stay within
+   `1e-3` of its exact value at `t = 2`. A per-element instead of per-variable
+   weight index (comphy-lab/pyoomph#24) leaves a later-declared weighted
+   variable uncontrolled, and both such cases then exceed the bound (by
+   factors of about 20 and 300).
+
+The regressions stage must report exactly eight passed, unskipped pytest cases
+(`EXPECTED_REGRESSION_PASSES` in `comphy/release.py`): one for each of the first
+four gates and four parametrised cases for the fifth.
 
 Any failed or skipped gate fails the contract. The tests run serially; MPI support
 is a build prerequisite checked by the doctor, rather than a claim that an MPI
