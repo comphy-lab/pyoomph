@@ -23,6 +23,14 @@ KEEP_RUNS=30
 # a few GB free; do not point it back at a tmpfs.
 NIGHTLY_TMPDIR=""
 
+# Branch a fully green run is merged into and pushed, e.g. "main". Only a PASS with nothing
+# skipped qualifies, and exactly the commit that was tested is merged (not whatever develop
+# has moved on to during the run). If the merge or the push fails -- a conflict with a fix
+# made directly on main, a rejected push -- the run is reported as FAILED. The checkout is
+# switched back to develop afterwards in any case. Needs push access without a prompt, e.g.
+# `git config credential.helper store` or an SSH key without passphrase. Empty switches it off.
+PROMOTE_TO=""
+
 # ------------------------------------------------------------------ environment ----
 #
 # cron starts with almost no environment: no conda, no venv, often no /usr/local/bin in
@@ -172,6 +180,17 @@ SMTP_FORCE_IPV4=1
 # that authenticated and will reject or rewrite anything else, and a From at a domain the
 # relay is not authorised to send for fails DMARC on arrival instead. --test-mail warns
 # about the mismatch.
+
+# ------------------------------------------------------------------ pushover ----
+
+# A short phone notification for every report (and every abort) through Pushover, independent
+# of MAIL_TO: the subject as title, the Steps table and the path of the full report as message.
+# Both empty switches it off. The token is an application token created at pushover.net for
+# nothing but this; keep it here, never in the script, which is in the repository.
+PUSHOVER_TOKEN=""
+PUSHOVER_USER=""
+# -2 to 2 as Pushover defines them; 1 bypasses the phone's quiet hours.
+PUSHOVER_PRIORITY=0
 
 # Number of lines of each failing log that is quoted in the mail body. The full logs stay
 # in LOG_DIR on the test machine.
