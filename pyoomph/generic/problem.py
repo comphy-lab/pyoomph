@@ -1158,8 +1158,10 @@ class Problem(_pyoomph.Problem):
         # one written by an earlier statement that has since finished. 0.1.6 adds the tracer
         # collections that live on an interface: only bulk meshes write theirs from inside their own
         # _define_state_file, so before it a continued run lost every particle a
-        # TracerTransferToInterface had trapped on a free surface. Older files still load.
-        self._dump_version = "0.1.6"
+        # TracerTransferToInterface had trapped on a free surface. 0.1.7 packs the refinement paths in the
+        # element/node keys with 4 bits per level instead of 3, since a pyramid has ten sons; the older
+        # base-8 keys are re-encoded on load (meshstate._rebase_paths). Older files still load.
+        self._dump_version = "0.1.7"
         self._last_bc_setting="init"
 
         self._output_step:int=0
@@ -1269,6 +1271,16 @@ class Problem(_pyoomph.Problem):
         
         #: Set e.g. to {"domain/velocity_*":"u","domain/pressure":"p"} to automatically setup field split IS for PETSc with names "u" and "p". If None, the default split is set like the field indices in the Jacobian information file, i.e. using "0", "1", etc. as prefixes
         self.petsc_fieldsplit=None
+
+        #: The block size the PETSc solver declares on the Jacobian (``MatSetBlockSize``) and on each
+        #: field-split index set, so that e.g. hypre's BoomerAMG coarsens a vector field per node instead
+        #: of per scalar unknown - worth 15x on 3d elasticity (dev_docs/dof_ordering.md section 6).
+        #: ``"auto"`` (the default) declares one wherever the equation numbering has one: every node
+        #: carries the same fields as one consecutive run. ``None`` never declares one. An integer is
+        #: checked against the numbering and raises when it does not hold, since PETSc accepts a wrong
+        #: block size silently and only solves slower. A Dirichlet condition on some components of a
+        #: node breaks the per-node runs while ``apply_Dirichlet_BCs_by_dof_removing`` is True.
+        self.petsc_block_size:"Literal['auto'] | int | None"="auto"
 
         #: Layout(s) for the global dof numbering, e.g.
         #: ``NodalBlockOrdering("domain/velocity_x","domain/velocity_y","domain/pressure")``, or a list
