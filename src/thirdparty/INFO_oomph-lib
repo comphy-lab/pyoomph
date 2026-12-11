@@ -844,3 +844,33 @@ it on one rank: under "mpirun -n 2 --distribute" rank 1 raised that error and th
 find_neighbours() keeps its own throw, so calling it directly on an empty forest is still reported.
 Upstream equivalent: none known; upstream has the guard in the quad and oct forests but not in the
 binary one.
+
+##########################################################################
+nodes.cc (Changed on 8th December 2026, BoundaryNodeBase::remove_from_boundary frees an empty
+Boundary_coordinates_pt map):
+remove_from_boundary erased the node's entry for boundary b from Boundary_coordinates_pt but never
+deleted the map once it was empty, unlike its handling of Boundaries_pt a few lines below. So
+boundary_coordinates_have_been_set_up() stayed true on a node with no boundary coordinates left.
+pyoomph removes spurious boundary memberships (TemplatedMeshBase::repair_boundary_node_membership_from_face_tags, see
+dev_docs/boundary_node_membership.md section 8 item 2) and reads that flag when it fills the zeta
+buffers of a face element (src/elements.cpp, fill_element_info), where a true flag on such a node
+leads to get_coordinates_on_boundary dereferencing a map entry that does not exist.
+The map is now deleted and the pointer reset when the last entry goes, which is what the destructor
+and the Boundaries_pt branch already do.
+Upstream equivalent: none; upstream has the same asymmetry.
+
+##########################################################################
+problem.cc (Changed on 10th December 2026, load balancing treats a RefineableElement without a tree as
+non-refineable):
+Problem::get_data_to_be_sent_during_load_balancing, send_data_to_be_sent_during_load_balancing and
+get_flat_packed_refinement_pattern_for_load_balancing take "dynamic_cast<RefineableElement*> succeeds" to
+mean the element sits in a refinement tree, and call tree_pt()->stick_leaves_into_vector() (or
+root_element_pt()) on it. pyoomph's ODE element (BulkElementODE0d) is a RefineableElement through
+pyoomph's common element base but is never put into a tree, so tree_pt() is null and every
+Problem::load_balance() with an ODE in the problem segfaulted there. Such an element is its own root
+with no leaves, which is exactly the non-refineable branch, so the three casts now go through
+load_balance_tree_element_pt(), which returns null for a tree-less RefineableElement.
+Measured: "mpirun -n 2 --distribute" with an ODE domain, load_balance() by hand -> segfault in
+Tree::stick_leaves_into_vector(this=0x0); with the change the run matches the undistributed one.
+See pyoomph_release dev_docs/load_balancing.md.
+Upstream equivalent: none; upstream has no tree-less RefineableElements.
