@@ -89,10 +89,6 @@ namespace pyoomph
 	protected:
 		// See has_complete_interface_topological_ids().
 		bool interface_topological_ids_complete = false;
-		// (nnode, nelement) at the last completed sweep. Nodes are only ever created by generation or by
-		// refinement, both of which change these, so an unchanged pair means there is nothing to do --
-		// which matters because pair_is_topological() asks once per pair per repair round.
-		unsigned long topo_ids_at_nnode = 0, topo_ids_at_nelement = 0;
 
 		Problem *problem; // Owning Problem (non-owning pointer)
 		std::string domainname; // Name of the domain this mesh represents, e.g. as used in the Python interface
@@ -379,12 +375,26 @@ namespace pyoomph
 		// performed, halo elements included). Sets interface_topological_ids_complete.
 		void assign_interface_topological_ids();
 		// Did the last assign_interface_topological_ids() reach every node of this mesh? False means
-		// something was created outside the two routes above, and the interface machinery must then fall
-		// back to matching by position rather than silently compare an unset id.
+		// something was created outside the two routes above. Diagnostic only: a coincident interface is
+		// always matched topologically, and an interface node without an id raises there.
 		bool has_complete_interface_topological_ids() const { return interface_topological_ids_complete; }
 
 		// --- Partition-independent addressing, for state files (dev_docs/distributed_state_files.md) ---
 		void assign_global_base_element_indices();            // number the roots; must run before distribute()
+		// Forget this mesh's halo/haloed/shared lookup scheme. oomph's Mesh::distribute() APPENDS to it
+		// and only clears it when pruning, so a mesh that goes into a second distribute() without
+		// having been rebuilt (an ODE mesh in Problem.load_balance()) would carry the first one's lists
+		// alongside the new ones.
+		void clear_halo_lookup_schemes()
+		{
+#ifdef OOMPH_HAS_MPI
+			Root_halo_element_pt.clear();
+			Root_haloed_element_pt.clear();
+			Halo_node_pt.clear();
+			Haloed_node_pt.clear();
+			Shared_node_pt.clear();
+#endif
+		}
 		std::vector<long> get_element_structural_keys();      // (root index, packed tree path) per element
 		// Order two elements the same way on every rank: by root index, then by the refinement path
 		// read root->leaf. <0 if a comes first, >0 if b does, 0 if it cannot be decided (the base
@@ -714,8 +724,9 @@ namespace pyoomph
 		// a periodic domain) by nearest-neighbor lookup via a KD-tree, populating opposite_interior_facets etc.
 		virtual void connect_interface_elements_by_kdtree(InterfaceMesh *other);
 		// The same pairing on the cross-domain topological node identity rather than on the positions.
-		// Used by connect_interface_elements_by_kdtree whenever both sides carry a complete set of ids and
-		// the connection is coincident; see pyoomph::Node::interface_topological_id.
+		// Used by connect_interface_elements_by_kdtree for every coincident connection (a node without an
+		// id is an error there); only a translated/periodic pair keeps the positions. See
+		// pyoomph::Node::interface_topological_id.
 		virtual void connect_interface_elements_topologically(InterfaceMesh *other);
 		unsigned get_nodal_dimension() override;
 		int get_element_dimension() override;
