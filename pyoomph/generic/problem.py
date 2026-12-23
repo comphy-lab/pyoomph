@@ -72,6 +72,7 @@ import io
 import contextlib
 from typing import IO
 
+from .load_balancing import LoadBalancing
 from .adaptive_recovery import AdaptiveResolveRecovery, SpatialAdaptResolveError
 from ..typings import *
 
@@ -1023,6 +1024,12 @@ class Problem(_pyoomph.Problem):
         self.remove_macro_elements_after_initial_adaption:bool | Literal["auto"]="auto" # "auto" means: Only if the coordinates are free
         #: In distributed runs, we call load balance after each non-uniform adaptions
         self.call_load_balance_in_initial_adaption=False
+        # run(load_balance=...): accepted time steps since the last check, and the imbalance the last
+        # balance could not get below the requested limit (None: it could)
+        self._steps_since_load_balance_check=0
+        self._unreachable_load_imbalance:float | None=None
+        # Set by remove_macro_elements(): a mesh rebuilt by load_balance() has them back
+        self._removed_macro_elements:bool | Literal["auto"]=False
 
         #: Minimum error of all meshes for spatial adaptivity. If the error is below this threshold, we may unrefine locally.
         self.min_permitted_error:float=0.0001	#Some defaults for the meshes
@@ -1158,8 +1165,10 @@ class Problem(_pyoomph.Problem):
         # one written by an earlier statement that has since finished. 0.1.6 adds the tracer
         # collections that live on an interface: only bulk meshes write theirs from inside their own
         # _define_state_file, so before it a continued run lost every particle a
-        # TracerTransferToInterface had trapped on a free surface. Older files still load.
-        self._dump_version = "0.1.6"
+        # TracerTransferToInterface had trapped on a free surface. 0.1.7 packs the refinement paths in the
+        # element/node keys with 4 bits per level instead of 3, since a pyramid has ten sons; the older
+        # base-8 keys are re-encoded on load (meshstate._rebase_paths). Older files still load.
+        self._dump_version = "0.1.7"
         self._last_bc_setting="init"
 
         self._output_step:int=0
@@ -1269,6 +1278,16 @@ class Problem(_pyoomph.Problem):
         
         #: Set e.g. to {"domain/velocity_*":"u","domain/pressure":"p"} to automatically setup field split IS for PETSc with names "u" and "p". If None, the default split is set like the field indices in the Jacobian information file, i.e. using "0", "1", etc. as prefixes
         self.petsc_fieldsplit=None
+
+        #: The block size the PETSc solver declares on the Jacobian (``MatSetBlockSize``) and on each
+        #: field-split index set, so that e.g. hypre's BoomerAMG coarsens a vector field per node instead
+        #: of per scalar unknown - worth 15x on 3d elasticity (dev_docs/dof_ordering.md section 6).
+        #: ``"auto"`` (the default) declares one wherever the equation numbering has one: every node
+        #: carries the same fields as one consecutive run. ``None`` never declares one. An integer is
+        #: checked against the numbering and raises when it does not hold, since PETSc accepts a wrong
+        #: block size silently and only solves slower. A Dirichlet condition on some components of a
+        #: node breaks the per-node runs while ``apply_Dirichlet_BCs_by_dof_removing`` is True.
+        self.petsc_block_size:"Literal['auto'] | int | None"="auto"
 
         #: Layout(s) for the global dof numbering, e.g.
         #: ``NodalBlockOrdering("domain/velocity_x","domain/velocity_y","domain/pressure")``, or a list
@@ -5639,6 +5658,18 @@ class Problem(_pyoomph.Problem):
                     print(msg)
                 return
             ensure_pymetis_available()
+            # What load_balance() has to rebuild: oomph-lib's Problem::load_balance() deletes the meshes and
+            # asks build_mesh() (i.e. _build_mesh) for "the state the problem was in when it was first
+            # distributed" - here, whole and uniformly refined. That is each mesh's template (a remesh
+            # replaces it) and its uniform level (initialise() refines before distributing, coupled domains
+            # only to their common level), so both are recorded at the moment it is true.
+            self._mesh_state_at_distribution={}
+            self._unreachable_load_imbalance=None
+            for _name,_m in self._meshdict.items():
+                if isinstance(_m,MeshFromTemplateBase):
+                    # Uniform here (oomph refuses to distribute anything else), so any element's level is it.
+                    _levels=[e.refinement_level() for e in _m.elements()] if _m.refinement_possible() else []
+                    self._mesh_state_at_distribution[_name]=(_m._templatemesh,max(_levels) if _levels else 0)
             # Unknowns on the interior-facet skeleton ARE supported here, in every discontinuous space
             # including the nodal ones (D1/D2/D1TB/D2TB): a facet shared by two ranks is owned by the
             # one that assembles it, and setup_interior_facet_halo_scheme() makes the other holder's
@@ -5718,6 +5749,7 @@ class Problem(_pyoomph.Problem):
 
 
     def remove_macro_elements(self,mode:bool | Literal["auto"]="auto"):        
+        self._removed_macro_elements=mode
         for _,m in self._meshdict.items():
             if isinstance(m,ODEStorageMesh):
                 continue
@@ -9987,7 +10019,7 @@ class Problem(_pyoomph.Problem):
 
 
     def run(self, endtime:ExpressionOrNum, timestep:ExpressionNumOrNone=None,*, outstep:ExpressionNumOrNone | bool=None, numouts:int | None=None, out_initially:bool | None=None,
-            temporal_error:None | float=None, outstep_relative_to_zero:bool=True,spatial_adapt:int=0,startstep:ExpressionNumOrNone=None,maxstep:ExpressionNumOrNone=None,newton_solver_tolerance:None | float=None,do_not_set_IC:bool | Literal["auto"]="auto",globally_convergent_newton:bool=False,max_newton_iterations:None | int=None,starttime:ExpressionNumOrNone=None,suppress_resolve_after_adapt=False,max_newton_to_increase_time_step:int | None=None)->ExpressionOrNum:
+            temporal_error:None | float=None, outstep_relative_to_zero:bool=True,spatial_adapt:int=0,startstep:ExpressionNumOrNone=None,maxstep:ExpressionNumOrNone=None,newton_solver_tolerance:None | float=None,do_not_set_IC:bool | Literal["auto"]="auto",globally_convergent_newton:bool=False,max_newton_iterations:None | int=None,starttime:ExpressionNumOrNone=None,suppress_resolve_after_adapt=False,max_newton_to_increase_time_step:int | None=None,load_balance:"bool | LoadBalancing"=False)->ExpressionOrNum:
         """
         Run the problem for a specified duration, potential with output calls and temporal and/or spatial adaptivity.
         All time quantities must be given in dimensional units, e.g. ``second``, if you use e.g. :py:meth:`~Problem.set_scaling` with e.g. ``temporal=1*second`` for a dimensional problem.
@@ -10010,6 +10042,7 @@ class Problem(_pyoomph.Problem):
             starttime: The start time of the simulation. If specified, it will override the current time.
             suppress_resolve_after_adapt: Whether to suppress the resolve after adaptation. If set to `True`, the resolve after adaptation will be suppressed.
             max_newton_to_increase_time_step: The maximum number of Newton iterations to increase the time step size. If specified, the adaptive time step will only be increased if the number of Newton iterations is less than this value.
+            load_balance: Whether to repartition a distributed problem during the run when the elements have become unevenly spread over the processes. ``True`` uses the defaults of :py:class:`~pyoomph.generic.load_balancing.LoadBalancing`; pass such an object to set how often to check and which imbalance is acceptable. Does nothing unless the problem is distributed.
 
         Returns:
             The final time of the simulation after the run call.
@@ -10022,6 +10055,7 @@ class Problem(_pyoomph.Problem):
         """
         if endtime is None:
             raise ValueError("Must specify an endtime")
+        balancing=LoadBalancing.from_argument(load_balance)
         
         if self._bifurcation_tracking_parameter_name is not None:
             raise RuntimeError("Cannot use run with bifurcation tracking enabled. Use solve instead to find the bifurcation or call deactivate_bifurcation_tracking() before")
@@ -10246,11 +10280,20 @@ class Problem(_pyoomph.Problem):
             self._suggested_next_dt=float(ndt/TS)
             return ndt
 
+        if balancing is not None and self.is_distributed():
+            self._require_load_balanceable() # now rather than in the middle of the run
+
         first_step=True
         while self.get_current_time(as_float=True, dimensional=False) < float(endtime / TS):
             if self._abort_current_run:
                 self._abort_current_run=False
                 return currentdt
+            # Between two steps, never inside one: a rejected step restores the dofs by flat index (see
+            # _perform_pending_remesh). Before the step rather than after the last one, so that the
+            # output and the state file are written and the end of the run does not balance for nothing.
+            if balancing is not None and self._steps_since_load_balance_check>=balancing.every:
+                self._steps_since_load_balance_check=0
+                self.load_balance_if_necessary(balancing.max_imbalance)
             tnd = self.get_current_time(as_float=True, dimensional=False)
             if ndouttimes is not None:
                 # Check if the current timestep would exceed the next output
@@ -10266,6 +10309,7 @@ class Problem(_pyoomph.Problem):
                     currentdt = (nextndout - tnd) * TS
 
             nextdt = self.solve(timestep=currentdt, temporal_error=temporal_error,spatial_adapt=spatial_adapt,newton_solver_tolerance=newton_solver_tolerance,do_not_set_IC=do_not_set_IC,globally_convergent_newton=globally_convergent_newton,max_newton_iterations=max_newton_iterations,suppress_resolve_after_adapt=suppress_resolve_after_adapt)
+            self._steps_since_load_balance_check+=1
             if first_step and float(nextdt/currentdt)>=1.0-1e-14:
                 if single_step_desired:
                     test=self.get_current_time(as_float=True, dimensional=False) - float(endtime / TS)
@@ -12155,24 +12199,177 @@ Patrick E. Farrell, Ásgeir Birkisson & Simon W. Funke, https://arxiv.org/pdf/14
 
 
     # Called from load_balance
+    def _build_mesh(self):
+        """Rebuild every bulk mesh from its template, as it was when the problem was first distributed.
+
+        Not dead code, however it looks from Python: oomph-lib's Problem::load_balance() calls the
+        virtual build_mesh(), whose pyoomph override dispatches here through the nanobind trampoline.
+        oomph has flushed the sub-meshes by then (and, for pyoomph, kept the old mesh objects alive), and
+        afterwards refines the fresh meshes to the pruned level and redistributes them. Removing this as
+        "uncalled" (fc330c45) made every load_balance() die in the C++ base class.
+
+        Each new mesh takes the old one as previous_mesh, which carries the adaptivity settings over and
+        rebuilds the interface meshes against the new bulk mesh. ODE meshes are not distributed, so they
+        are kept as they are; rebuild_global_mesh_from_list() adds them back.
+        """
+        # The same replacement force_remesh() does for a remeshed domain: the new mesh takes over the
+        # old one's generated code (and the template domain's element code) and gets its interface
+        # elements generated against it -- otherwise each InterfaceMesh is left without the bulk mesh
+        # it rebuilds from, which is the "bulkmesh was not set" load_balance() used to die with.
+        # Built from the template and at the uniform level recorded in distribute(): oomph matches the
+        # elements it receives by their number in the base mesh it distributed, so anything else hands
+        # it a different mesh (measured: a null element and a segfault on two coupled domains, which
+        # distribute at their common initial level 1, when this rebuilt them at level 0).
+        state=getattr(self,"_mesh_state_at_distribution",None)
+        if state is None:
+            raise RuntimeError("load_balance() needs a problem that was distributed by distribute()")
+        uniform_levels:dict[str,int]={}
+        new_meshes:dict[str,"MeshFromTemplate1d | MeshFromTemplate2d | MeshFromTemplate3d"]={}
+        for meshname,eqtree in self._equation_system.get_children().items():
+            if eqtree._is_ode():
+                continue
+            oldmesh=self._meshdict.get(meshname,None)
+            if oldmesh is None or meshname not in state:
+                raise RuntimeError("Cannot rebuild the mesh of domain '"+meshname+"' for load balancing: it was not there when the problem was distributed")
+            assert isinstance(oldmesh,(MeshFromTemplate1d,MeshFromTemplate2d,MeshFromTemplate3d))
+            template,uniform_levels[meshname]=state[meshname]
+            newmesh=MeshFromTemplate(self,template,meshname,eqtree,previous_mesh=oldmesh)
+            newmesh._initial_uniform_refinement_level=oldmesh._initial_uniform_refinement_level
+            self._meshdict[meshname]=newmesh
+            new_meshes[meshname]=newmesh
+            assert oldmesh._codegen is not None and oldmesh._codegen._code is not None
+            oldmesh._codegen._mesh=newmesh
+            oldmesh._codegen._code._exchange_mesh(newmesh)
+            newmesh._construct_after_remesh()
+            # Whole and unrefined here, exactly as before the first distribute(); the base element
+            # numbers are what the state files and the refinement signatures address elements by.
+            newmesh.assign_global_base_element_indices()
+            for tree_depth in range(3):
+                newmesh._generate_interface_elements(tree_depth)
+            newmesh._tracers=oldmesh._tracers
+            for _,tracercoll in newmesh._tracers.items():
+                tracercoll._set_mesh(newmesh)
+        # The ODE meshes are kept, not rebuilt, so they still carry the first distribute()'s state into
+        # the redistribution that follows this call. Two parts of it, both of which lost the ODE's dof:
+        # * the halo marks on the element and its internal data (see _redistribute_after_remeshing() for
+        #   the same reset and what goes wrong without it);
+        # * the mesh's halo/haloed lookup lists, which distribute() appends to rather than replaces. With
+        #   the old lists left in, the previous owner kept "sending" its halo copy's equation number
+        #   (unnumbered, i.e. -1) to the new owner, which overwrote its own and saw the value as pinned.
+        for _m in self._meshdict.values():
+            if isinstance(_m,ODEStorageMesh):
+                _m.get_element().set_halo_owner(-1)
+                _m._clear_halo_lookup_schemes()
+        # oomph has flushed the sub-meshes AND deleted the global mesh (mesh_pt()==0) before calling
+        # this, so the global mesh is BUILT, not rebuilt: rebuild_global_mesh() dereferences the
+        # deleted one. The interface-mesh list still names the old meshes and is refilled.
+        self._interfacemeshes=[]
+        self.rebuild_global_mesh_from_list(rebuild=False)
+        # RefineToLevel, RefineMaxElementSize & co. live on the mesh object, so the new meshes have none:
+        # without this the first adapt after a load_balance() unrefined everything they had asked for
+        # (measured: 214 dofs -> 81 on two coupled domains). Registering may raise the stored initial
+        # level to the requested one, which is not what was distributed, so that is put back.
+        initial_levels={n:m._initial_uniform_refinement_level for n,m in new_meshes.items()}
+        self._reregister_refinement_directives(new_meshes)
+        for n,m in new_meshes.items():
+            m._initial_uniform_refinement_level=initial_levels[n]
+        if any(l>0 for l in uniform_levels.values()):
+            # The same uniform refinement initialise() does before distributing.
+            self.actions_before_adapt()
+            for meshname,lvl in uniform_levels.items():
+                for _ in range(lvl):
+                    self._meshdict[meshname].refine_uniformly()
+            self.relink_external_data()
+            self.actions_after_adapt()
+        self.invalidate_cached_mesh_data()
+
+    def _require_load_balanceable(self)->None:
+        """Stop with a clear message if the problem holds something load balancing cannot move.
+
+        Collective: the periodic nodes may all sit on one partition.
+        """
+        self._require_no_deflation("Load balancing")
+        if get_mpi_any(any(m.has_periodic_nodes() for m in self._meshdict.values() if not isinstance(m,ODEStorageMesh))):
+            raise RuntimeError("Load balancing is not supported for distributed meshes with periodic "
+                               "boundaries: the periodic connections are not restored when the mesh is rebuilt.")
+
     def load_balance(self):
+        """Repartition a distributed problem, so that every process holds about the same number of elements.
+
+        Does not change the solution, and does nothing unless the problem is distributed. Collective, and
+        to be called between solves only. See ``run(load_balance=...)`` for doing it automatically.
+        """
         if not self.is_distributed():
             return
-        
+        self._require_load_balanceable()
+        # Eigenvectors are dof vectors of the numbering that is about to change
+        self.invalidate_eigendata()
+        # METIS would weight the elements by their measured assembly times: never the same twice, and
+        # not what get_load_imbalance() measures. Without any times it counts elements.
+        self._clear_elemental_assembly_time()
+        # A process would look for its tracers in the elements it holds afterwards and lose those that
+        # moved to another one. So do what a state file does: gather them all, and let each process pick
+        # its own from them at the end. (Only the fading trails of removed particles are not carried.)
+        tracers:list[tuple[_pyoomph.TracerCollection,Any,Any]]=[]
+        for m in [bm for bm in self._meshdict.values() if not isinstance(bm,ODEStorageMesh)]+sorted(self._interfacemeshes,key=lambda im:im.get_full_name()):
+            for name in sorted(m._tracers):
+                coll=m._tracers[name]
+                tracers.append((coll,*coll._save_state(True)))
+                coll.clear()
         super().load_balance()
 
         self.rebuild_global_mesh_from_list(rebuild=True)
         # Repartitioning moves facets between ranks, so which of them is a halo has changed. This path
         # does not go through actions_after_adapt(), so the skeletons' halo scheme is rebuilt here.
         self.setup_interior_facet_halo_scheme()
+        if self._removed_macro_elements:
+            # The meshes were rebuilt from their templates, macro elements included. On a moving mesh the
+            # next adaption would put its new boundary nodes back onto the undeformed geometry.
+            self.remove_macro_elements(self._removed_macro_elements)
         self.actions_after_remeshing()
         self.reapply_boundary_conditions()
-        print("After load balance, we have",self.nsub_mesh(),"submeshes, and the mesh dict keys are: "+str(self._meshdict.keys()))
-        print("ON PROC",get_mpi_rank(),self.ndof(),self.nsub_mesh(),self.mesh_pt(0).nelement()) #type:ignore
-        
-        
-        
-                
+        for coll,positions,tags in tracers:
+            coll._load_state(positions,tags,True) #type:ignore
+
+    def get_load_imbalance(self)->float:
+        """The number of elements on the busiest process over the mean per process: 1 is perfectly balanced,
+        1.25 means that the busiest process has 25% more than the average.
+
+        Counts the bulk elements each process owns. Collective; always 1 unless the problem is distributed.
+        """
+        if not self.is_distributed() or get_mpi_nproc()<=1:
+            return 1.0
+        owned=sum(1 for m in self._meshdict.values() if not isinstance(m,ODEStorageMesh)
+                    for e in m.elements() if not e.is_halo())
+        total=get_mpi_sum(owned)
+        return float(get_mpi_max(owned)*get_mpi_nproc()/total) if total>0 else 1.0
+
+    def load_balance_if_necessary(self,max_imbalance:float | None=1.25)->bool:
+        """Call :py:meth:`load_balance` if :py:meth:`get_load_imbalance` exceeds ``max_imbalance``
+        (``None``: always). Collective, between solves only.
+
+        Only whole elements of the base mesh can be moved, so a coarse one may not allow for
+        ``max_imbalance``. It is then not tried again until the imbalance has grown by another 10%.
+
+        Returns:
+            bool: True if the problem was balanced.
+        """
+        if not self.is_distributed() or get_mpi_nproc()<=1:
+            return False
+        before=self.get_load_imbalance()
+        if max_imbalance is not None:
+            if before<=max_imbalance:
+                self._unreachable_load_imbalance=None
+                return False
+            if self._unreachable_load_imbalance is not None and before<=1.1*self._unreachable_load_imbalance:
+                return False
+        self.load_balance()
+        after=self.get_load_imbalance()
+        self._unreachable_load_imbalance=after if max_imbalance is not None and after>max_imbalance else None
+        if not self.is_quiet() and get_mpi_rank()==0:
+            print("LOAD BALANCING: imbalance %.3g -> %.3g"%(before,after))
+        return True
+
 
 ############## DOF SELECTOR ###################
 class _DofSelector:
