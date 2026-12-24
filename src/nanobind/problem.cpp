@@ -960,6 +960,18 @@ void PyReg_Problem(nb::module_ &m)
 			 "The nproc+1 row cut points a replicated MPI run should split the Jacobian at so that no block of the active dof "
 			 "layout is cut through. Empty when there is no layout, fewer than two ranks, a distributed problem (where each "
 			 "rank's dofs are contiguous already), or when some block is longer than a rank's share.")
+		.def("_dof_block_size", [](pyoomph::Problem *self, std::vector<int> fields, unsigned first_row, unsigned nrow_local, bool collective)
+			 { return self->dof_block_size(fields, first_row, nrow_local, collective); },
+			 nb::arg("fields"), nb::arg("first_row"), nb::arg("nrow_local"), nb::arg("collective"),
+			 "(block_size, reason): the constant number of consecutive dofs per node among the dofs of the given global field "
+			 "indices (empty: all dofs) whose equations lie in [first_row, first_row+nrow_local), or (1, why not). With "
+			 "collective=True every rank must call it and they agree. See dev_docs/dof_ordering.md section 6.3.")
+		.def("_set_align_row_split_to_nodes", &pyoomph::Problem::set_align_row_split_to_nodes, nb::arg("flag"),
+			 "Whether a replicated MPI run keeps its Jacobian row split off the nodes, so that a block size can be declared. "
+			 "Takes effect at the next equation numbering.")
+		.def("_get_align_row_split_to_nodes", &pyoomph::Problem::get_align_row_split_to_nodes)
+		.def("_node_row_blocks", &pyoomph::Problem::get_node_row_blocks,
+			 "The [first,last] equation ranges of the nodes a replicated row split is kept off, for diagnostics and tests.")
 		.def("_dof_ordering_blocks", &pyoomph::Problem::get_dof_ordering_blocks,
 			 "The [first,last] equation ranges of the active dof layout's blocks, for diagnostics and tests.")
 		.def("_clear_dof_ordering_specs", &pyoomph::Problem::clear_dof_ordering_specs,
@@ -1771,6 +1783,14 @@ void PyReg_Problem(nb::module_ &m)
 #endif
 			},
 			"Re-balance the distribution of the problem's meshes across the available MPI processes. No-op if pyoomph was built without MPI support.")
+		.def(
+			"_clear_elemental_assembly_time", [](pyoomph::Problem *self)
+			{
+#ifdef OOMPH_HAS_MPI
+				self->clear_elemental_assembly_time();
+#endif
+			},
+			"Forget the measured assembly time of each element, so that load_balance() distributes by the number of elements. No-op if pyoomph was built without MPI support.")
 		.def("_build_mesh", &pyoomph::Problem::_build_mesh,
 			 "Hook, overridable in Python, used to (re-)build the problem's mesh when required for load balancing in a distributed (MPI) problem.")
 		.def("is_distributed", &pyoomph::Problem::distributed, "Return whether the problem's meshes are currently distributed across multiple MPI processes.")
