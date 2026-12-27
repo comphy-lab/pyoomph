@@ -72,12 +72,24 @@ def successful_evidence(wheel: Path) -> tuple[dict, dict]:
             {
                 "name": "regressions",
                 "exit_code": 0,
-                "stdout": "8 passed in 12.34s\n",
+                "stdout": "10 passed in 12.34s\n",
                 "stderr": "",
             },
         ],
     }
     return sync, verification
+
+
+def current_evidence(sync: dict) -> None:
+    sync.pop("mirrors")
+    sync.update(
+        status="current", publication="not-requested", published=False,
+        comphy_sha=CANDIDATE, candidate_ref="comphy",
+        qualification={
+            "mode": "current-comphy", "expected_sha": CANDIDATE,
+            "contained_upstream_sha": UPSTREAM, "observed_upstream_sha": "4" * 40,
+        },
+    )
 
 
 class FakeGitHub:
@@ -90,6 +102,7 @@ class FakeGitHub:
         self.comphy_sha = COMPHY
         self.candidate_sha = CANDIDATE
         self.candidate_parents = [COMPHY, UPSTREAM]
+        self.comparison = "behind"
         self.ref = None
         self.tag_object = None
         self.release = None
@@ -122,7 +135,7 @@ class FakeGitHub:
         if path.endswith("git/ref/heads/comphy"):
             return {"ref": "refs/heads/comphy", "object": {"sha": self.comphy_sha}}
         if "/compare/" in path:
-            status = "identical" if self.candidate_sha == self.comphy_sha else "behind"
+            status = "identical" if self.candidate_sha == self.comphy_sha else self.comparison
             return {"status": status}
         if "git/ref/tags/" in path or "git/refs/tags/" in path:
             if self.ref is None and allow_not_found:
@@ -263,6 +276,7 @@ class ReleaseValidationTests(unittest.TestCase):
             ("in progress", lambda run: run.update(status="in_progress", conclusion=None)),
             ("wrong repository", lambda run: run["repository"].update(full_name="attacker/pyoomph")),
             ("wrong workflow", lambda run: run.update(path=".github/workflows/other.yml", name="Other")),
+            ("pull request qualification", lambda run: run.update(event="pull_request")),
         )
         for label, mutate in mutations:
             run = successful_run()
@@ -333,20 +347,47 @@ class ReleaseValidationTests(unittest.TestCase):
                 ("skipped", lambda report: report["stages"][-1].update(stdout="6 passed, 1 skipped")),
                 ("no pass count", lambda report: report["stages"][-1].update(stdout="completed")),
                 ("pre-#24 selection", lambda report: report["stages"][-1].update(stdout="4 passed in 9.87s")),
-                ("deselected", lambda report: report["stages"][-1].update(stdout="8 passed, 1 deselected")),
+                ("pre-Stokes selection", lambda report: report["stages"][-1].update(stdout="8 passed in 12.34s")),
+                ("deselected", lambda report: report["stages"][-1].update(stdout="10 passed, 1 deselected")),
             ):
                 sync, verification = successful_evidence(wheel)
                 change(verification)
                 with self.subTest(label=label), self.assertRaises(release.ReleaseError):
                     release.validate_evidence(sync, verification, CANDIDATE, wheel, successful_run())
 
+    def test_current_qualification_binds_dispatch_head_and_provenance(self):
+        with tempfile.TemporaryDirectory() as raw:
+            wheel = Path(raw) / "pyoomph.whl"
+            wheel.write_bytes(b"wheel")
+            sync, verification = successful_evidence(wheel)
+            current_evidence(sync)
+            run = successful_run() | {"head_sha": CANDIDATE}
+            source = release.validate_evidence(sync, verification, CANDIDATE, wheel, run)
+            self.assertEqual(source["upstream_sha"], UPSTREAM)
+            self.assertEqual(source["observed_upstream_sha"], "4" * 40)
+            self.assertEqual(source["qualification_mode"], "current-comphy")
+
+            for label, mutate in (
+                ("scheduled", lambda s, r: r.update(event="schedule")),
+                ("wrong workflow head", lambda s, r: r.update(head_sha=COMPHY)),
+                ("wrong expected SHA", lambda s, r: s["qualification"].update(expected_sha=COMPHY)),
+                ("published", lambda s, r: s.update(published=True)),
+                ("wrong branch", lambda s, r: s.update(candidate_ref="main")),
+                ("unknown mode", lambda s, r: s["qualification"].update(mode="other")),
+                ("missing ancestry", lambda s, r: s["qualification"].pop("contained_upstream_sha")),
+            ):
+                with self.subTest(label=label), self.assertRaises(release.ReleaseError):
+                    changed_sync, changed_run = copy.deepcopy(sync), copy.deepcopy(run)
+                    mutate(changed_sync, changed_run)
+                    release.validate_evidence(changed_sync, verification, CANDIDATE, wheel, changed_run)
+
     def test_runner_and_release_require_the_same_complete_regression_summary(self):
         self.assertEqual(verify.EXPECTED_REGRESSION_PASSES, release.EXPECTED_REGRESSION_PASSES)
-        self.assertTrue(verify.regression_summary_is_complete("8 passed in 12.34s\n"))
-        coloured = "\x1b[32m\x1b[1m8 passed\x1b[0m\x1b[32m in 12.34s\x1b[0m\n"
+        self.assertTrue(verify.regression_summary_is_complete("10 passed in 12.34s\n"))
+        coloured = "\x1b[32m\x1b[1m10 passed\x1b[0m\x1b[32m in 12.34s\x1b[0m\n"
         self.assertTrue(verify.regression_summary_is_complete(coloured))
-        for summary in ("7 passed, 1 deselected in 9.1s", "8 passed, 1 deselected",
-                        "7 passed, 1 skipped", "4 passed in 9.87s", "completed"):
+        for summary in ("9 passed, 1 deselected in 9.1s", "10 passed, 1 deselected",
+                        "9 passed, 1 skipped", "8 passed in 9.87s", "completed"):
             with self.subTest(summary=summary):
                 self.assertFalse(verify.regression_summary_is_complete(summary))
 
@@ -488,6 +529,72 @@ class PublicationTests(unittest.TestCase):
                 self.publish(bundle, fake)
 
             self.assertFalse(any(call[0] == "upload_assets" for call in fake.calls))
+            self.assertFalse(any(call[0] == "api" and call[1] != "GET" for call in fake.calls))
+
+    def test_current_qualification_requires_same_tip_at_publication(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            artifacts = self.make_artifacts(root)
+            receipt = artifacts / "comphy-sync" / "sync.json"
+            sync = json.loads(receipt.read_text())
+            current_evidence(sync)
+            receipt.write_text(json.dumps(sync))
+            fake = FakeGitHub(artifacts)
+            fake.comphy_sha = fake.run["head_sha"] = CANDIDATE
+            bundle = root / "bundle"
+            manifest = release.prepare(TAG, CANDIDATE, RUN_ID, bundle, github=fake)
+            self.assertTrue(manifest["eligibility"]["promotable"])
+            self.assertEqual(manifest["source"]["qualification_mode"], "current-comphy")
+            notes = (bundle / "RELEASE-NOTES.md").read_text()
+            self.assertIn(f"Contained upstream develop revision: `{UPSTREAM}`", notes)
+            self.assertIn(f"Observed upstream develop tip: `{'4' * 40}`", notes)
+
+            fake.comphy_sha = COMPHY  # The legacy path would accept a fresh child.
+            fake.calls.clear()
+            with self.assertRaisesRegex(release.ReleaseError, "comphy tip has changed"):
+                self.publish(bundle, fake)
+            self.assertFalse(any(call[0] == "api" and call[1] != "GET" for call in fake.calls))
+
+            fake.comphy_sha = CANDIDATE
+            result = self.publish(bundle, fake)
+            self.assertTrue(result["immutable"])
+            self.assertFalse(any(call[0:2] == ("api", "PATCH") and
+                                 call[2].endswith("git/refs/heads/comphy") for call in fake.calls))
+            fake.comphy_sha = "9" * 40
+            fake.comparison = "ahead"
+            fake.calls.clear()
+            self.assertTrue(self.publish(bundle, fake)["recovered"])
+            self.assertFalse(any(call[0] == "api" and call[1] != "GET" for call in fake.calls))
+
+    def test_current_qualification_preserves_draft_when_tip_moves_during_upload(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            artifacts = self.make_artifacts(root)
+            receipt = artifacts / "comphy-sync" / "sync.json"
+            sync = json.loads(receipt.read_text())
+            current_evidence(sync)
+            receipt.write_text(json.dumps(sync))
+            fake = FakeGitHub(artifacts)
+            fake.comphy_sha = fake.run["head_sha"] = CANDIDATE
+            bundle = root / "bundle"
+            release.prepare(TAG, CANDIDATE, RUN_ID, bundle, github=fake)
+            upload = fake.upload_assets
+
+            def upload_then_move_tip(tag, paths):
+                upload(tag, paths)
+                fake.comphy_sha = COMPHY
+
+            with mock.patch.object(fake, "upload_assets", side_effect=upload_then_move_tip):
+                with self.assertRaisesRegex(release.ReleaseError, "draft preserved"):
+                    self.publish(bundle, fake)
+            self.assertTrue(fake.release["draft"])
+
+            fake.comparison = "ahead"
+            fake.comphy_sha = "9" * 40
+            fake.calls.clear()
+            with self.assertRaisesRegex(release.ReleaseError, "new tag"):
+                self.publish(bundle, fake)
+            self.assertTrue(fake.release["draft"])
             self.assertFalse(any(call[0] == "api" and call[1] != "GET" for call in fake.calls))
 
     def test_retry_resumes_the_exact_draft_without_reuploading_assets(self):

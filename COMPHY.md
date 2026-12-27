@@ -49,6 +49,17 @@ downstream lockfiles, installs on compute hosts or opens upstream PRs. The
 separate **CoMPhy release** Action can promote and publish an explicitly
 approved snapshot, as described below.
 
+For a reviewed fix already merged into `comphy`, dispatch maintenance on
+`comphy` with **qualify_current_sha** set to the full current commit.
+This mode runs the existing wheel verification without mirroring or merging
+upstream. It records the upstream revision already contained in the selected
+commit and the separately observed upstream tip. Leave **publish_workflows**
+off. The SHA must match the workflow head and the live branch tip.
+
+Same-repository pull requests to `comphy` run wheel verification on their
+exact head. The publisher requires a separate qualifying maintenance run
+on `comphy`.
+
 The `comphy-sync` artifact records source SHAs, mirror changes and candidate
 identity. `comphy-verification` retains test evidence and the built wheel for
 90 days. Link the exact run and preserve its evidence with each accepted
@@ -93,7 +104,12 @@ To release the reviewed version, run the same workflow with **publish** and
 the exact tag/SHA/run ID. The preparation job presents the complete proposal
 again before the publishing job waits for `VatsalSy` to approve the protected
 `comphy-release` environment. Approve only after checking that run's proposal.
-The approval applies to that specific version and its notes, not future releases.
+For a **qualify_current_sha** receipt, the candidate must still be the live
+`comphy` tip at publication. Each proposal needs its own approval.
+Keep the branch stable through publication. If it advances after tag creation
+and before publication, preserve the draft and spent tag. Qualify the new
+tip under a new tag. A retry can still verify a completed immutable release
+against its original bundle after the branch advances.
 
 After approval the publisher rechecks the original evidence and current branch,
 fast-forwards `comphy` if the candidate is still eligible, creates an annotated

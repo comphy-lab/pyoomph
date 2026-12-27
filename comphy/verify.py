@@ -19,8 +19,9 @@ from datetime import datetime, timezone
 
 # Passed pytest cases the regressions stage must report: one each for remeshing RSS,
 # remeshing lifetime, state-file continuation and Taylor--Culick restart, plus four
-# ODE temporal-error-weight cases (#24). comphy/release.py checks the same count.
-EXPECTED_REGRESSION_PASSES = 8
+# ODE temporal-error-weight cases (#24) and two Stokes pressure cases.
+# comphy/release.py checks the same count.
+EXPECTED_REGRESSION_PASSES = 10
 _PASSED = re.compile(r"(?:^|\s)(\d+) passed(?:[,\s]|$)")
 _NOT_RUN = re.compile(r"\d+ (?:skipped|deselected|xfailed|xpassed)")
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -162,6 +163,7 @@ def main() -> int:
                 "taylor_culick_case.py",
                 "test_taylor_culick_restart.py",
                 "test_ode_temporal_error_weights.py",
+                "test_stokes_pressure_test_scaling.py",
             ):
                 shutil.copy2(control_root / "comphy" / "tests" / name, staged / name)
             for name in ("test_state_file_restart.py", "test_remeshing_leaks.py"):
@@ -173,6 +175,7 @@ def main() -> int:
                 "tests/test_state_file_restart.py::test_restart_reproduces_the_state_and_the_continuation[superlu-0.0-transient]",
                 "tests/test_taylor_culick_restart.py",
                 "tests/test_ode_temporal_error_weights.py",
+                "tests/test_stokes_pressure_test_scaling.py",
             ]
             tests = _run(
                 [str(python), "-I", "-m", "pytest", "-q", "-ra", "--color=no", "-s", "--durations=10", *selections],

@@ -175,6 +175,68 @@ class PrepareIntegrationTests(unittest.TestCase):
             publish_workflows=publish_workflows,
         )
 
+    def test_qualifies_current_tip_without_writing_either_remote(self):
+        graph = self.fixture.populate()
+        before_fork = self.fixture.remote_heads(self.fixture.fork)
+        before_upstream = self.fixture.remote_heads(self.fixture.upstream)
+        report = sync.qualify_current(
+            self.fixture.checkout("qualify"), graph["comphy"], graph["comphy"],
+            os.fspath(self.fixture.fork), os.fspath(self.fixture.upstream),
+        )
+        self.assertEqual(report["status"], "current")
+        self.assertEqual(report["candidate_sha"], graph["comphy"])
+        self.assertEqual(report["qualification"], {
+            "mode": "current-comphy",
+            "expected_sha": graph["comphy"],
+            "contained_upstream_sha": graph["fork_develop"],
+            "observed_upstream_sha": graph["upstream_develop"],
+        })
+        self.assertFalse(report["published"])
+        self.assertEqual(self.fixture.remote_heads(self.fixture.fork), before_fork)
+        self.assertEqual(self.fixture.remote_heads(self.fixture.upstream), before_upstream)
+
+    def test_refuses_wrong_workflow_head_or_moved_comphy_tip(self):
+        graph = self.fixture.populate()
+        fork, upstream = os.fspath(self.fixture.fork), os.fspath(self.fixture.upstream)
+        with self.assertRaisesRegex(RuntimeError, "workflow head"):
+            sync.qualify_current(
+                self.fixture.checkout("wrong-head"), graph["comphy"], graph["fork_develop"],
+                fork, upstream,
+            )
+        successor = self.fixture.commit(graph["comphy"], {"next.txt": "next"}, "Move comphy")
+        self.fixture.push(self.fixture.fork, comphy=successor)
+        with self.assertRaisesRegex(RuntimeError, "tip differs"):
+            sync.qualify_current(
+                self.fixture.checkout("moved-tip"), graph["comphy"], graph["comphy"], fork, upstream,
+            )
+
+    def test_current_tip_rejects_rewritten_upstream(self):
+        graph = self.fixture.populate(divergent_develop=True)
+        with self.assertRaisesRegex(RuntimeError, "diverged"):
+            sync.qualify_current(
+                self.fixture.checkout("diverged"), graph["comphy"], graph["comphy"],
+                os.fspath(self.fixture.fork), os.fspath(self.fixture.upstream),
+            )
+
+    def test_current_tip_rejects_ambiguous_ancestry_or_concurrent_update(self):
+        graph = self.fixture.populate()
+        real_git = sync.git
+        for command, message in (("merge-base", "unique contained"), ("ls-remote", "tip changed")):
+            def simulate_race(root, *args, **kwargs):
+                result = real_git(root, *args, **kwargs)
+                if args[:2] == ("merge-base", "--all") and command == "merge-base":
+                    result.stdout += graph["fork_main"] + "\n"
+                if args[0] == command == "ls-remote":
+                    result.stdout = graph["fork_main"] + "\trefs/heads/comphy\n"
+                return result
+
+            with self.subTest(command=command), mock.patch.object(sync, "git", simulate_race):
+                with self.assertRaisesRegex(RuntimeError, message):
+                    sync.qualify_current(
+                        self.fixture.checkout(command), graph["comphy"], graph["comphy"],
+                        os.fspath(self.fixture.fork), os.fspath(self.fixture.upstream),
+                    )
+
     def test_fast_forwards_mirrors_and_preserves_comphy(self):
         graph = self.fixture.populate()
 
@@ -548,6 +610,24 @@ class GitHelperTests(unittest.TestCase):
         self.assertNotIn("leaked-checkout-token", env["GIT_CONFIG_VALUE_0"])
         self.assertNotIn("ghs_actions_token", env.get("GIT_CONFIG_VALUE_0", ""))
 
+    def test_current_tip_cli_rejects_writes_and_untrusted_contexts_before_fetch(self):
+        env = {"GITHUB_REPOSITORY": "comphy-lab/pyoomph", "GITHUB_REF": "refs/heads/comphy",
+               "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_SHA": "a" * 40}
+        argv = ["sync.py", "--qualify-current", env["GITHUB_SHA"], "--report", "unused.json"]
+        for extra, override in (
+            (["--publish"], {}), (["--publish-workflows"], {}), ([], {"PUBLISH_WORKFLOWS": "true"}),
+            ([], {"GITHUB_REPOSITORY": "other/pyoomph"}), ([], {"GITHUB_REF": "refs/heads/main"}),
+            ([], {"GITHUB_EVENT_NAME": "pull_request"}),
+        ):
+            with self.subTest(extra=extra, override=override), mock.patch.dict(
+                os.environ, env | override, clear=True
+            ), mock.patch.object(sys, "argv", argv + extra), redirect_stderr(StringIO()):
+                with mock.patch.object(sync, "qualify_current") as qualify:
+                    with self.assertRaises(SystemExit) as error:
+                        sync.main()
+                    self.assertEqual(error.exception.code, 2)
+                    qualify.assert_not_called()
+
     def test_main_records_redacted_git_stderr(self):
         token = "ghs_not_a_real_token"
         stderr = (
@@ -561,6 +641,7 @@ class GitHelperTests(unittest.TestCase):
         report_path = Path(self.temporary.name) / "receipts" / "sync.json"
         argv = ["sync.py", "--publish", "--report", str(report_path)]
         environ = {
+            "PUBLISH_WORKFLOWS": "false",
             "GH_TOKEN": token,
             "GITHUB_TOKEN": token,
             "GITHUB_REPOSITORY": "comphy-lab/pyoomph",

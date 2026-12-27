@@ -40,7 +40,7 @@ environment. `PYTHONPATH` is removed and all Python probes use isolated mode.
 
 ## Drive and assertions
 
-The selected suite has five gates and a ten-minute execution timeout:
+The selected suite has six gates and a ten-minute execution timeout:
 
 1. `comphy/tests/test_remeshing_rss.py` rebuilds the same roughly 1,000-element
    C2 mesh four warm-up times and twelve measured times. Each measured rebuild
@@ -69,10 +69,14 @@ The selected suite has five gates and a ten-minute execution timeout:
    weight index (comphy-lab/pyoomph#24) leaves a later-declared weighted
    variable uncontrolled, and both such cases then exceed the bound (by
    factors of about 20 and 300).
+6. `comphy/tests/test_stokes_pressure_test_scaling.py` solves dimensional
+   Stokes flow in two channels, exercising both default and distinct pressure
+   names. It checks the pressure test scales, converged residual, velocity
+   profile, pressure gradient and divergence against plane Poiseuille flow.
 
-The regressions stage must report exactly eight passed, unskipped pytest cases
+The regressions stage must report exactly ten passed, unskipped pytest cases
 (`EXPECTED_REGRESSION_PASSES` in `comphy/release.py`): one for each of the first
-four gates and four parametrised cases for the fifth.
+four gates, four cases for the fifth and two for the sixth.
 
 Any failed or skipped gate fails the contract. The tests run serially; MPI support
 is a build prerequisite checked by the doctor, rather than a claim that an MPI

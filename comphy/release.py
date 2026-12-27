@@ -29,8 +29,8 @@ SHA_PATTERN = re.compile(r"[0-9a-f]{40}\Z")
 # Passed pytest cases the regressions stage of comphy/verify.py must report (it
 # defines the same constant; comphy/test_release.py asserts they agree): one
 # each for remeshing RSS, remeshing lifetime, state-file continuation and planar
-# Taylor--Culick restart, plus four ODE temporal-error-weight cases (#24).
-EXPECTED_REGRESSION_PASSES = 8
+# Taylor--Culick restart, plus four ODE temporal-error-weight cases (#24) and two Stokes pressure cases.
+EXPECTED_REGRESSION_PASSES = 10
 REQUIRED_STAGES = {
     "create_environment", "install_candidate", "doctor", "regressions"
 }
@@ -273,6 +273,23 @@ def validate_evidence(sync: dict[str, Any], verification: dict[str, Any],
     actual_wheel_hash = sha256_file(wheel)
     if verification.get("wheel_sha256") != actual_wheel_hash:
         raise ReleaseError("wheel SHA-256 does not match the verification receipt")
+    if "qualification" in sync:
+        qualification = sync["qualification"]
+        if (not isinstance(qualification, dict) or qualification.get("mode") != "current-comphy"
+                or run.get("event") != "workflow_dispatch"
+                or sync.get("status") != "current" or sync.get("candidate_ref") != "comphy"
+                or sync.get("published") is not False or sync.get("publication") != "not-requested"
+                or qualification.get("expected_sha") != candidate_sha or comphy_sha != candidate_sha):
+            raise ReleaseError("current-tip qualification must bind the exact comphy workflow head")
+        return {
+            "comphy_sha": comphy_sha,
+            "upstream_sha": validate_sha(str(qualification.get("contained_upstream_sha", "")),
+                                         "contained upstream SHA"),
+            "observed_upstream_sha": validate_sha(str(qualification.get("observed_upstream_sha", "")),
+                                                  "observed upstream SHA"),
+            "qualification_mode": "current-comphy",
+            "wheel_sha256": actual_wheel_hash,
+        }
     # The candidate merges the develop revision the mirror may publish. When the
     # workflow gate holds the mirror back, "after" is a later upstream commit that
     # this release does not contain, so it must not be recorded as the source.
@@ -293,7 +310,8 @@ def _ref_sha(gh: GitHub, branch: str) -> str:
 
 
 def release_eligibility(gh: GitHub, candidate_sha: str,
-                        comphy_sha: str | None = None) -> dict[str, Any]:
+                        comphy_sha: str | None = None, *,
+                        require_current: bool = False) -> dict[str, Any]:
     candidate_sha = validate_sha(candidate_sha)
     evidence_base = validate_sha(comphy_sha, "comphy SHA") if comphy_sha else None
     current = _ref_sha(gh, "comphy")
@@ -304,7 +322,9 @@ def release_eligibility(gh: GitHub, candidate_sha: str,
     first_parent = parents[0].get("sha", "").lower() if parents else ""
     fresh = first_parent == current
     state = "contained" if contained else "fresh" if fresh else "stale"
-    return {"state": state, "promotable": contained or fresh,
+    if require_current and current != candidate_sha:
+        state = "stale"
+    return {"state": state, "promotable": state != "stale",
             "candidate_sha": candidate_sha, "comphy_sha": current,
             "first_parent": first_parent, "evidence_base": evidence_base}
 
@@ -319,11 +339,19 @@ def _ensure_absent(gh: GitHub, tag: str) -> None:
 def build_release_notes(tag: str, candidate_sha: str, run: dict[str, Any],
                         source: dict[str, str], wheel_name: str,
                         wheel_hash: str) -> str:
+    upstream = f"- Upstream develop: `{source['upstream_sha']}`"
+    if source.get("qualification_mode") == "current-comphy":
+        upstream = (
+            f"- Contained upstream develop revision: `{source['upstream_sha']}`\n"
+            f"- Observed upstream develop tip: `{source['observed_upstream_sha']}`"
+        )
     return f"""# {tag}
 
-Tested CoMPhy snapshot of pyoomph.
+Tested CoMPhy snapshot of pyoomph. The fork applies the continuity test
+scale to the configured Stokes pressure field and constrains Gmsh to
+versions below 5 for meshio compatibility.
 
-- Upstream develop: `{source['upstream_sha']}`
+{upstream}
 - Candidate: `{candidate_sha}`
 - Candidate base: `{source['comphy_sha']}`
 - Verification run: {run['html_url']}
@@ -331,9 +359,9 @@ Tested CoMPhy snapshot of pyoomph.
 - Wheel SHA-256: `{wheel_hash}`
 - Build: Ubuntu 24.04, Python 3.13, OpenMPI 4, `PYOOMPH_USE_MPI=ON`
 
-The bounded verification covers five serial software regressions: remeshing RSS,
-remeshing lifetime, state-file continuation, planar Taylor--Culick restart, and
-per-variable temporal error weights of ODE unknowns.
+The bounded serial checks cover remeshing memory and lifetime, state-file
+continuation, Taylor--Culick restart, ODE error weights and dimensional Stokes
+flow with both default and custom pressure names.
 MPI availability is checked at import, but distributed MPI correctness, scaling,
 other platforms, numerical convergence, and campaign-level scientific validity
 are outside this release's evidence.
@@ -385,7 +413,8 @@ def prepare(tag: str, candidate_sha: str, verification_run: int, output: Path,
         sync = load_json(sync_path)
         verification = load_json(verification_path)
         source = validate_evidence(sync, verification, candidate_sha, wheel_source, run)
-        eligibility = release_eligibility(gh, candidate_sha)
+        eligibility = release_eligibility(
+            gh, candidate_sha, require_current=source.get("qualification_mode") == "current-comphy")
         stage = temporary / "bundle"
         stage.mkdir()
         wheel, _ = _copy_evidence(download, stage)
@@ -400,8 +429,7 @@ def prepare(tag: str, candidate_sha: str, verification_run: int, output: Path,
             "candidate_sha": candidate_sha,
             "verification_run": verification_run,
             "run_url": run["html_url"],
-            "source": {"comphy_sha": source["comphy_sha"],
-                       "upstream_sha": source["upstream_sha"]},
+            "source": {key: value for key, value in source.items() if key != "wheel_sha256"},
             "eligibility": eligibility,
             "wheel": wheel.name,
             "files": {name: {"sha256": sha256_file(stage / name),
@@ -577,9 +605,6 @@ def publish(bundle: Path, github: GitHub | None = None) -> dict[str, Any]:
     manifest = _validate_bundle(bundle)
     gh = github or GitHub()
     _revalidate_remote_evidence(gh, manifest, bundle)
-    eligibility = release_eligibility(gh, manifest["candidate_sha"])
-    if not eligibility["promotable"]:
-        raise ReleaseError("candidate is stale: it is neither contained in comphy nor its fresh child")
     notes = (bundle / "RELEASE-NOTES.md").read_text(encoding="utf-8")
     manifest_hash = sha256_file(bundle / "manifest.json")
     marker = f"CoMPhy release bundle: {manifest_hash}"
@@ -595,6 +620,13 @@ def publish(bundle: Path, github: GitHub | None = None) -> dict[str, Any]:
                   "immutable": True, "recovered": True}
         print(json.dumps(result, sort_keys=True))
         return result
+    current_qualification = manifest["source"].get("qualification_mode") == "current-comphy"
+    eligibility = release_eligibility(gh, manifest["candidate_sha"], require_current=current_qualification)
+    if not eligibility["promotable"]:
+        if current_qualification:
+            raise ReleaseError("current-tip qualification is stale: the comphy tip has changed. "
+                               "Preserve any existing draft and tag. Qualify the new tip under a new tag.")
+        raise ReleaseError("candidate is stale: it is neither contained in comphy nor its fresh child")
     if eligibility["state"] == "fresh":
         gh.api(f"repos/{REPOSITORY}/git/refs/heads/comphy", method="PATCH",
                fields={"sha": manifest["candidate_sha"], "force": False})
@@ -602,6 +634,8 @@ def publish(bundle: Path, github: GitHub | None = None) -> dict[str, Any]:
             raise ReleaseError("recoverable partial publication: comphy update was not confirmed")
     tag = manifest["tag"]
     if ref is None:
+        if current_qualification and _ref_sha(gh, "comphy") != manifest["candidate_sha"]:
+            raise ReleaseError("comphy moved before tag creation. Qualify the new tip.")
         tag_object = gh.api(f"repos/{REPOSITORY}/git/tags", method="POST", fields={
             "tag": tag, "message": f"{tag}\n\n{marker}",
             "object": manifest["candidate_sha"], "type": "commit",
@@ -626,6 +660,9 @@ def publish(bundle: Path, github: GitHub | None = None) -> dict[str, Any]:
     if missing:
         gh.upload_assets(tag, missing)
     verified_assets = _check_assets(gh, release["id"], bundle, bundle_names)
+    if current_qualification and _ref_sha(gh, "comphy") != manifest["candidate_sha"]:
+        raise ReleaseError("comphy moved during current-tip publication, draft preserved. "
+                           "Keep the existing tag and qualify the new tip under a new tag.")
     gh.api(f"repos/{REPOSITORY}/releases/{release['id']}", method="PATCH",
            fields={"draft": False})
     final_ref = gh.api(f"repos/{REPOSITORY}/git/ref/tags/{tag}")
