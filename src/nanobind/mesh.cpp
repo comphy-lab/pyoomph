@@ -445,6 +445,12 @@ void PyReg_Mesh(nb::module_ &m)
 		.def("x_at_t", (const double &(pyoomph::Node::*)(const unsigned int &,const unsigned int &) const) & pyoomph::Node::x, nb::arg("history_index"), nb::arg("coordinate_index"), "Returns the Eulerian coordinate at the given coordinate index at a previous time level")
 		.def("x_lagr", (const double &(pyoomph::Node::*)(const unsigned int &) const) & pyoomph::Node::xi, nb::arg("coordinate_index"), "Returns the Lagrangian (undeformed/reference) coordinate at the given coordinate index")
 		.def("ndim", (unsigned(pyoomph::Node::*)() const) & pyoomph::Node::ndim, "Returns the number of Eulerian coordinate dimensions of this node")
+		.def("_interface_topological_id", [](pyoomph::Node *n) -> nb::object
+			 {
+				 if (!n->has_interface_topological_id()) return nb::none();
+				 const std::array<unsigned long long, 2> &id = n->get_interface_topological_id();
+				 return nb::make_tuple(id[0], id[1]);
+			 }, "The node's cross-domain topological identity as a pair of 64-bit integers, or None if unset. Two domains' nodes on a shared interface carry the same id iff they are the same point of the mesh template's refinement hierarchy; see pyoomph::Node::interface_topological_id")
 		.def("set_x", [](pyoomph::Node *n, unsigned const &ind, double const &x)
 			 { n->x(ind) = x; }, nb::arg("coordinate_index"), nb::arg("value"), "Sets the current Eulerian coordinate at the given coordinate index")
 		.def("set_x_at_t", [](pyoomph::Node *n, unsigned const &t,unsigned const &ind, double const &x)
@@ -513,6 +519,9 @@ void PyReg_Mesh(nb::module_ &m)
 			for(unsigned int i=0;i<zeta.size();i++){zeta[i]=zeta_prime[i];};
 			return zeta;
 		}, nb::arg("boundary_index"), "Returns the intrinsic boundary coordinate(s) zeta of this node on the given mesh boundary")
+		.def("is_halo", [](pyoomph::Node *n) { return n->is_halo(); }, "Under --distribute: True if this node is a copy of a node another rank owns")
+		.def("_boundary_coordinates_have_been_set_up", [](pyoomph::Node *n)
+			 { return n->boundary_coordinates_have_been_set_up(); }, "Diagnostic: True if this node holds boundary-coordinate storage for at least one boundary")
 		.def("is_a_copy", [](pyoomph::Node *n)
 			 { return n->is_a_copy(); }, "Returns True if this node is a periodic copy of another node, i.e. if it shares that node's values and equation numbers instead of owning any")
 		.def("copied_node_pt", [](pyoomph::Node *n)
@@ -632,11 +641,19 @@ void PyReg_Mesh(nb::module_ &m)
 			 {
 			#ifdef OOMPH_HAS_MPI
 			// owner<0 clears the halo mark (this rank owns the element), otherwise this copy becomes a
-			// halo of the one on rank `owner`.
+			// halo of the one on rank `owner`. The element's internal Data follows it: oomph's
+			// Mesh::distribute() marks the internal data of every halo element halo, but nothing ever
+			// marks it non-halo again, so an element whose ownership moved kept data that claimed the
+			// OLD owner - and a dof nobody numbered (an ODE's, after load_balance()).
 			if (owner<0) self->set_nonhalo();
 			else self->set_halo((unsigned)owner);
+			for (unsigned k = 0; k < self->ninternal_data(); k++)
+			{
+				if (owner<0) self->internal_data_pt(k)->set_nonhalo();
+				else self->internal_data_pt(k)->set_halo((unsigned)owner);
+			}
 			#endif
-			}, nb::arg("owner"), "In parallel (MPI) runs, declare who owns this element: -1 makes the calling process the owner, any other value marks this copy as a halo of the element on that process")
+			}, nb::arg("owner"), "In parallel (MPI) runs, declare who owns this element and its internal data: -1 makes the calling process the owner, any other value marks this copy as a halo of the element on that process")
 		.def("set_must_be_kept_as_halo", [](oomph::GeneralisedElement *self,bool halo)
 			 {
 			#ifdef OOMPH_HAS_MPI
@@ -1281,6 +1298,10 @@ void PyReg_Mesh(nb::module_ &m)
 			 { m->generate_interface_elements(bn, im->mesh(), jitcode); }), nb::arg("boundary_name"), nb::arg("interface_mesh"), nb::arg("jitcode"), "Creates interface elements attached to the given boundary of this (bulk) mesh, using the given compiled equation code, and adds them to the given interface mesh")
 		.def("is_mesh_distributed",mesh_method([](pyoomph::Mesh *m)
 			 { return m->is_mesh_distributed(); }), "Returns whether this mesh is distributed across multiple MPI processes")
+		.def("_clear_halo_lookup_schemes",mesh_method([](pyoomph::Mesh *m)
+			 { m->clear_halo_lookup_schemes(); }),
+			 "Forget the halo/haloed/shared element and node lists of this mesh. Only for a mesh that is about to be distributed "
+			 "again without having been rebuilt: oomph's distribute() appends to these lists rather than replacing them")
 		.def("assign_global_base_element_indices",mesh_method([](pyoomph::Mesh *m)
 			 { m->assign_global_base_element_indices(); }),
 			 "Numbers this mesh's root (base) elements in their current order and stores the number on the elements themselves. "
@@ -1691,8 +1712,8 @@ void PyReg_Mesh(nb::module_ &m)
 			 "and from Python once the mesh has been generated and initially refined")
 		.def("_has_complete_interface_topological_ids",mesh_method([](pyoomph::Mesh *self)
 			 { return self->has_complete_interface_topological_ids(); }),
-			 "Whether every node of this mesh carries a topological identity. False makes the coupled-interface "
-			 "machinery fall back to matching by position")
+			 "Whether every node of this mesh carries a topological identity. Diagnostic only: coincident interfaces "
+			 "are always matched by these identities, and an interface node without one raises")
 		.def("_adapt_pending_counts",mesh_method([](pyoomph::Mesh *self)
 			 {
 	   pyoomph::TemplatedMeshBase *tm=dynamic_cast<pyoomph::TemplatedMeshBase*>(self);
