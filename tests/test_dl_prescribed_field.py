@@ -6,7 +6,7 @@
 #  @section LICENSE
 #
 #  pyoomph - a multi-physics finite element framework based on oomph-lib and GiNaC
-#  Copyright (C) 2021-2026  Christian Diddens, Duarte Rocha & Maxim de Wildt
+#  Copyright (C) 2021-2027  Christian Diddens, Duarte Rocha & Maxim de Wildt
 #
 #  This program is free software: you can redistribute it and/or modify
 #  it under the terms of the GNU General Public License as published by
@@ -40,8 +40,7 @@
 # local_coord_is_valid(), which those elements did not implement, so initialise() raised an
 # OomphException for either condition. They implement it now (wedges_and_pyramids.hpp).
 #
-# Not covered here: carrying a DL field through a REFINEMENT. On every element without a tensor tree
-# (triangles, tets, wedges, pyramids) further_build() still copies only the constant from the father.
+# Carrying a DL field through a refinement and a coarsening is tested in test_dl_refinement_transfer.py.
 
 import sys
 import os

@@ -6,7 +6,7 @@
 #  @section LICENSE
 #
 #  pyoomph - a multi-physics finite element framework based on oomph-lib and GiNaC
-#  Copyright (C) 2021-2026  Christian Diddens, Duarte Rocha & Maxim de Wildt
+#  Copyright (C) 2021-2027  Christian Diddens, Duarte Rocha & Maxim de Wildt
 #
 #  This program is free software: you can redistribute it and/or modify
 #  it under the terms of the GNU General Public License as published by
@@ -81,7 +81,9 @@ def test_an_anisotropic_order_two_mesh_does_not_kill_the_process(tmp_path, high_
 def test_the_optimizer_giving_up_is_reported_and_says_what_to_do(tmp_path):
     """Surviving is not enough: the run has to say that the elements were left uncurved."""
     _proc, out = _mesh_the_torus(tmp_path)
-    assert "Failed to reach critical value" in out, \
+    # gmsh 4 reports "Failed to reach critical value in pass ...", gmsh 5 only the summary line
+    assert ("Failed to reach critical value" in out
+            or "Optimization failed (some measures below critical value)" in out), \
         "the torus no longer provokes the optimizer, so this file guards nothing:\n" + out[-3000:]
     assert "high_order_optimize=0" in out, "the warning does not name the way out:\n" + out[-3000:]
 

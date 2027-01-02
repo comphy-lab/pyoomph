@@ -6,7 +6,7 @@
 #  @section LICENSE
 #
 #  pyoomph - a multi-physics finite element framework based on oomph-lib and GiNaC
-#  Copyright (C) 2021-2026  Christian Diddens, Duarte Rocha & Maxim de Wildt
+#  Copyright (C) 2021-2027  Christian Diddens, Duarte Rocha & Maxim de Wildt
 #
 #  This program is free software: you can redistribute it and/or modify
 #  it under the terms of the GNU General Public License as published by
@@ -53,6 +53,12 @@ _WORKER = os.path.join(_HERE, "mpi_error_estimator_worker.py")
 def _skip_reason():
     if shutil.which("mpirun") is None:
         return "mpirun not found"
+    try:
+        from pyoomph.generic.mpi import has_mpi
+        if not has_mpi():
+            return "pyoomph was built without MPI"
+    except Exception as e:  # noqa: BLE001
+        return "MPI unavailable: " + str(e)
     return None
 
 

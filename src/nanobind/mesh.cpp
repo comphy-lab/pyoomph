@@ -1,6 +1,6 @@
 /*================================================================================
 pyoomph - a multi-physics finite element framework based on oomph-lib and GiNaC
-Copyright (C) 2021-2026  Christian Diddens, Duarte Rocha & Maxim de Wildt
+Copyright (C) 2021-2027  Christian Diddens, Duarte Rocha & Maxim de Wildt
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -445,6 +445,12 @@ void PyReg_Mesh(nb::module_ &m)
 		.def("x_at_t", (const double &(pyoomph::Node::*)(const unsigned int &,const unsigned int &) const) & pyoomph::Node::x, nb::arg("history_index"), nb::arg("coordinate_index"), "Returns the Eulerian coordinate at the given coordinate index at a previous time level")
 		.def("x_lagr", (const double &(pyoomph::Node::*)(const unsigned int &) const) & pyoomph::Node::xi, nb::arg("coordinate_index"), "Returns the Lagrangian (undeformed/reference) coordinate at the given coordinate index")
 		.def("ndim", (unsigned(pyoomph::Node::*)() const) & pyoomph::Node::ndim, "Returns the number of Eulerian coordinate dimensions of this node")
+		.def("_interface_topological_id", [](pyoomph::Node *n) -> nb::object
+			 {
+				 if (!n->has_interface_topological_id()) return nb::none();
+				 const std::array<unsigned long long, 2> &id = n->get_interface_topological_id();
+				 return nb::make_tuple(id[0], id[1]);
+			 }, "The node's cross-domain topological identity as a pair of 64-bit integers, or None if unset. Two domains' nodes on a shared interface carry the same id iff they are the same point of the mesh template's refinement hierarchy; see pyoomph::Node::interface_topological_id")
 		.def("set_x", [](pyoomph::Node *n, unsigned const &ind, double const &x)
 			 { n->x(ind) = x; }, nb::arg("coordinate_index"), nb::arg("value"), "Sets the current Eulerian coordinate at the given coordinate index")
 		.def("set_x_at_t", [](pyoomph::Node *n, unsigned const &t,unsigned const &ind, double const &x)
@@ -513,6 +519,17 @@ void PyReg_Mesh(nb::module_ &m)
 			for(unsigned int i=0;i<zeta.size();i++){zeta[i]=zeta_prime[i];};
 			return zeta;
 		}, nb::arg("boundary_index"), "Returns the intrinsic boundary coordinate(s) zeta of this node on the given mesh boundary")
+		.def("is_halo", [](pyoomph::Node *n) -> bool
+			 {
+		// oomph-lib declares Data::is_halo() only inside OOMPH_HAS_MPI; without MPI nothing is a halo
+#ifdef OOMPH_HAS_MPI
+			 return n->is_halo();
+#else
+			 (void)n; return false;
+#endif
+			 }, "Under --distribute: True if this node is a copy of a node another rank owns")
+		.def("_boundary_coordinates_have_been_set_up", [](pyoomph::Node *n)
+			 { return n->boundary_coordinates_have_been_set_up(); }, "Diagnostic: True if this node holds boundary-coordinate storage for at least one boundary")
 		.def("is_a_copy", [](pyoomph::Node *n)
 			 { return n->is_a_copy(); }, "Returns True if this node is a periodic copy of another node, i.e. if it shares that node's values and equation numbers instead of owning any")
 		.def("copied_node_pt", [](pyoomph::Node *n)
@@ -632,11 +649,19 @@ void PyReg_Mesh(nb::module_ &m)
 			 {
 			#ifdef OOMPH_HAS_MPI
 			// owner<0 clears the halo mark (this rank owns the element), otherwise this copy becomes a
-			// halo of the one on rank `owner`.
+			// halo of the one on rank `owner`. The element's internal Data follows it: oomph's
+			// Mesh::distribute() marks the internal data of every halo element halo, but nothing ever
+			// marks it non-halo again, so an element whose ownership moved kept data that claimed the
+			// OLD owner - and a dof nobody numbered (an ODE's, after load_balance()).
 			if (owner<0) self->set_nonhalo();
 			else self->set_halo((unsigned)owner);
+			for (unsigned k = 0; k < self->ninternal_data(); k++)
+			{
+				if (owner<0) self->internal_data_pt(k)->set_nonhalo();
+				else self->internal_data_pt(k)->set_halo((unsigned)owner);
+			}
 			#endif
-			}, nb::arg("owner"), "In parallel (MPI) runs, declare who owns this element: -1 makes the calling process the owner, any other value marks this copy as a halo of the element on that process")
+			}, nb::arg("owner"), "In parallel (MPI) runs, declare who owns this element and its internal data: -1 makes the calling process the owner, any other value marks this copy as a halo of the element on that process")
 		.def("set_must_be_kept_as_halo", [](oomph::GeneralisedElement *self,bool halo)
 			 {
 			#ifdef OOMPH_HAS_MPI
@@ -1281,23 +1306,31 @@ void PyReg_Mesh(nb::module_ &m)
 			 { m->generate_interface_elements(bn, im->mesh(), jitcode); }), nb::arg("boundary_name"), nb::arg("interface_mesh"), nb::arg("jitcode"), "Creates interface elements attached to the given boundary of this (bulk) mesh, using the given compiled equation code, and adds them to the given interface mesh")
 		.def("is_mesh_distributed",mesh_method([](pyoomph::Mesh *m)
 			 { return m->is_mesh_distributed(); }), "Returns whether this mesh is distributed across multiple MPI processes")
+		.def("_clear_halo_lookup_schemes",mesh_method([](pyoomph::Mesh *m)
+			 { m->clear_halo_lookup_schemes(); }),
+			 "Forget the halo/haloed/shared element and node lists of this mesh. Only for a mesh that is about to be distributed "
+			 "again without having been rebuilt: oomph's distribute() appends to these lists rather than replacing them")
 		.def("assign_global_base_element_indices",mesh_method([](pyoomph::Mesh *m)
 			 { m->assign_global_base_element_indices(); }),
 			 "Numbers this mesh's root (base) elements in their current order and stores the number on the elements themselves. "
 			 "Must be called before the problem is distributed, while the mesh still holds all of them: afterwards each process "
 			 "only sees its own share. The numbers address elements independently of the partition and are what makes state files "
 			 "interchangeable between serial and distributed runs")
-		.def("get_element_structural_keys",mesh_method([](pyoomph::Mesh *m)
+		.def("get_element_structural_keys",mesh_method([](pyoomph::Mesh *m, unsigned width)
 			 {
-			 auto v=m->get_element_structural_keys();
+			 auto v=m->get_element_structural_keys(width);
 			 auto arr=vector_to_ndarray(v);
-			 return arr; }),
-			 "For every element, in local element order, the pair (index of its root element in the undistributed base mesh, "
-			 "packed path through the refinement tree) as a flat array of 2*nelement entries. This addresses an element "
-			 "independently of the partition; see assign_global_base_element_indices")
+			 return arr; }), nb::arg("width")=0,
+			 "For every element, in local element order, the index of its root element in the undistributed base mesh followed "
+			 "by its path through the refinement tree packed into `width` words (15 levels per word), as a flat array of "
+			 "(1+width)*nelement entries. width=0 takes as many words as the deepest element here needs, see "
+			 "get_structural_path_depth. This addresses an element independently of the partition; see "
+			 "assign_global_base_element_indices")
+		.def("get_structural_path_depth",mesh_method([](pyoomph::Mesh *m) { return m->get_structural_path_depth(); }),
+			 "The number of refinement levels between the deepest element and its root in the base mesh")
 		.def("get_all_refinement_signatures",mesh_method([](pyoomph::Mesh *m)
 			 {
-			 std::vector<long> roots; std::vector<int> lengths, data;
+			 std::vector<std::int64_t> roots; std::vector<int> lengths, data;
 			 m->get_all_refinement_signatures(roots,lengths,data);
 			 return std::make_tuple(vector_to_ndarray(roots),vector_to_ndarray(lengths),vector_to_ndarray(data)); }),
 			 "The refinement tree of every root element this mesh holds, ascending by global index: the roots, the length of "
@@ -1691,8 +1724,8 @@ void PyReg_Mesh(nb::module_ &m)
 			 "and from Python once the mesh has been generated and initially refined")
 		.def("_has_complete_interface_topological_ids",mesh_method([](pyoomph::Mesh *self)
 			 { return self->has_complete_interface_topological_ids(); }),
-			 "Whether every node of this mesh carries a topological identity. False makes the coupled-interface "
-			 "machinery fall back to matching by position")
+			 "Whether every node of this mesh carries a topological identity. Diagnostic only: coincident interfaces "
+			 "are always matched by these identities, and an interface node without one raises")
 		.def("_adapt_pending_counts",mesh_method([](pyoomph::Mesh *self)
 			 {
 	   pyoomph::TemplatedMeshBase *tm=dynamic_cast<pyoomph::TemplatedMeshBase*>(self);
@@ -1939,12 +1972,15 @@ void PyReg_Mesh(nb::module_ &m)
 		.def("_connect_interface_elements_by_kdtree",handle_method<InterfaceMeshHandle>([](pyoomph::InterfaceMesh *self, MeshHandleBase *other)
 			 { self->connect_interface_elements_by_kdtree(dynamic_cast<pyoomph::InterfaceMesh *>(other->mesh())); }), nb::arg("other"), "Connects this interface mesh's elements to the spatially closest elements of another interface mesh using a kd-tree search, e.g. to set up two-sided interfaces")
 		.def("rebuild_after_adapt",handle_method<InterfaceMeshHandle>(&pyoomph::InterfaceMesh::rebuild_after_adapt), "Regenerates this interface mesh's elements after the adjacent bulk mesh has been adapted")
-		.def("get_interface_element_structural_keys",handle_method<InterfaceMeshHandle>([](pyoomph::InterfaceMesh *self)
+		.def("get_structural_path_depth",handle_method<InterfaceMeshHandle>([](pyoomph::InterfaceMesh *self) { return self->get_structural_path_depth(); }),
+			 "The number of refinement levels between the deepest bulk element this interface hangs off and its root")
+		.def("get_interface_element_structural_keys",handle_method<InterfaceMeshHandle>([](pyoomph::InterfaceMesh *self, unsigned width)
 			 {
-			 auto v=self->get_interface_element_structural_keys();
-			 return vector_to_ndarray(v); }),
-			 "For every element of this interface, in local element order, the triple (root element index in the undistributed "
-			 "base mesh, packed refinement path, face index in the bulk element) as a flat array of 3*nelement entries. A face "
+			 auto v=self->get_interface_element_structural_keys(width);
+			 return vector_to_ndarray(v); }), nb::arg("width")=0,
+			 "For every element of this interface, in local element order, the root element index in the undistributed base "
+			 "mesh, the refinement path packed into `width` words (0: as many as needed here) and the face index in the bulk "
+			 "element, as a flat array of (2+width)*nelement entries. A face "
 			 "element has no refinement tree of its own, so this addresses it through the bulk element it is attached to; the "
 			 "result is independent of the partition, which is what lets a state file written on one number of processes be "
 			 "read on another. Entries are -1 when the base element indices have not been assigned yet.")

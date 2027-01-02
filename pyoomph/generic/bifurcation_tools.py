@@ -7,7 +7,7 @@ from __future__ import annotations
 #  @section LICENSE
 #
 #  pyoomph - a multi-physics finite element framework based on oomph-lib and GiNaC
-#  Copyright (C) 2021-2026  Christian Diddens, Duarte Rocha & Maxim de Wildt
+#  Copyright (C) 2021-2027  Christian Diddens, Duarte Rocha & Maxim de Wildt
 #
 #  This program is free software: you can redistribute it and/or modify
 #  it under the terms of the GNU General Public License as published by
@@ -36,6 +36,8 @@ from .. import _pyoomph_core as _pyoomph
 import numpy,scipy
 from .assembly import CustomAssemblyBase
 from ..solvers.generic import DefaultMatrixType,zero_csr_rows,csr_rows_to_identity
+if TYPE_CHECKING:
+    from .distributed_la import LinearAlgebraBackend,RowLayout,DistVector
 
 from scipy.sparse import csr_matrix      
 
@@ -774,10 +776,30 @@ class AugmentedAssemblyHandler(CustomAssemblyBase):
         super().__init__()
         self._augdof_spec=None
         self._group_is_scalar:list[bool]=[]
-        self.la=None           # the linear-algebra backend, set once the layouts are known
-        self.base_layout=None  # the BASE dof layout: what the multi-assembly returns blocks on
-        self.augmented_layout=None # what the bordered system is built on
+        # Set by _refresh_layouts() once the augmentation is installed; read through the properties
+        # below, which refuse to hand out None.
+        self._la:Optional["LinearAlgebraBackend"]=None   # the linear-algebra backend
+        self._base_layout:Optional["RowLayout"]=None     # the BASE dof layout: what the multi-assembly returns blocks on
+        self._augmented_layout:Optional["RowLayout"]=None # what the bordered system is built on
         self.eqn_table=None    # naive -> real augmented equation numbers; empty means the identity
+
+    @property
+    def la(self)->"LinearAlgebraBackend":
+        """The linear-algebra backend; exists once initialize() has installed the augmentation."""
+        assert self._la is not None, "initialize() must be called before the layouts are used"
+        return self._la
+
+    @property
+    def base_layout(self)->"RowLayout":
+        """The BASE dof layout, i.e. what the multi-assembly returns blocks on."""
+        assert self._base_layout is not None, "initialize() must be called before the layouts are used"
+        return self._base_layout
+
+    @property
+    def augmented_layout(self)->"RowLayout":
+        """The layout the bordered system is built on."""
+        assert self._augmented_layout is not None, "initialize() must be called before the layouts are used"
+        return self._augmented_layout
 
     def supports_mpi(self)->bool:
         """Whether this handler's algebra is written against a row layout rather than a global one.
@@ -808,9 +830,9 @@ class AugmentedAssemblyHandler(CustomAssemblyBase):
         """
         from .distributed_la import RowLayout,get_la_backend
         problem=self.get_problem()
-        self.la=get_la_backend(problem)
-        self.base_layout=RowLayout.base(problem)
-        self.augmented_layout=RowLayout.augmented(problem)
+        self._la=get_la_backend(problem)
+        self._base_layout=RowLayout.base(problem)
+        self._augmented_layout=RowLayout.augmented(problem)
         self.eqn_table=problem._get_augmented_eqn_table()
 
     def after_layouts_ready(self):
@@ -1230,7 +1252,7 @@ class HopfTracker(CustomBifurcationTracker):
         self.C_local=DistVector.from_global(self.C,self.base_layout)
         self.C_replicated=self.replicated(self.C)
         
-    def get_residuals_and_jacobian(self,require_jacobian:bool,dparameter:str | None=None)->NPFloatArray | tuple[NPFloatArray, DefaultMatrixType]: # type: ignore[override] # the base's overloads narrow the return by require_jacobian; every implementation here is the general one
+    def get_residuals_and_jacobian(self,require_jacobian:bool,dparameter:str | None=None)->"NPFloatArray | DistVector | tuple[NPFloatArray | DistVector, DefaultMatrixType]": # type: ignore[override] # the base's overloads narrow the return by require_jacobian; every implementation here is the general one
         la,base,aug,table=self.la,self.base_layout,self.augmented_layout,self.eqn_table
         groups=self.group_is_scalar
         Vr,Vi,p,omega=self.split_vectors(1) # Get all the augmented dofs
@@ -1392,7 +1414,7 @@ class _NormalModeBifurcationTrackerBase(CustomBifurcationTracker):
     # Note the consumers (the normal-mode trackers) are still refused under mpirun by
     # supports_mpi(); this is correct here so that migrating them does not also have to find it.
     def _patch_first_row(self)->int:
-        return self.base_layout.first_row if self.base_layout is not None else 0
+        return self._base_layout.first_row if self._base_layout is not None else 0
 
     def patch_residuals(self,eigen:bool,R:list[NPFloatArray] | NPFloatArray):
         if not isinstance(R,list):
@@ -1751,7 +1773,7 @@ class CriticalWavenumberTracker(_NormalModeBifurcationTrackerBase):
         # layout is set here; _refresh_layouts() re-reads it once the augmentation is in.
         from .distributed_la import RowLayout
         from .mpi import get_mpi_nproc,get_mpi_any,mpi_allgather_square_csr
-        self.base_layout=RowLayout.base(prob) if prob.is_distributed() else RowLayout.serial(
+        self._base_layout=RowLayout.base(prob) if prob.is_distributed() else RowLayout.serial(
             prob._get_n_unaugmented_dofs() or prob.ndof())
         # This one solve stays REPLICATED, unlike everything else in this class, and the reason is
         # that it is complex: A = J_c + lambda*M_c with lambda = i*omega. The backend's distributed
@@ -1940,7 +1962,7 @@ class CriticalWavenumberTracker(_NormalModeBifurcationTrackerBase):
         finally:
             kp.value=k0
 
-    def get_residuals_and_jacobian(self,require_jacobian:bool,dparameter:str | None=None)->NPFloatArray | tuple[NPFloatArray, DefaultMatrixType]: # type: ignore[override] # see the other implementations
+    def get_residuals_and_jacobian(self,require_jacobian:bool,dparameter:str | None=None)->"NPFloatArray | DistVector | tuple[NPFloatArray | DistVector, DefaultMatrixType]": # type: ignore[override] # see the other implementations
         # The imaginary contribution is never named here: every request for it goes through
         # _pairs_assemble, which knows whether the problem has one.
         rc,kn=self.real_contribution,self.mode_parameter
@@ -2354,7 +2376,7 @@ class NormalModeEigenbranchTracker(_NormalModeBifurcationTrackerBase):
         super().__init__(problem,eigenvector,azimuthal_m,cartesian_k,eigenscale,nonlinear_length_constraint)
         self.parameter=None # No parameter means essentially take the real part as adjustable parameter
                 
-    def get_residuals_and_jacobian(self,require_jacobian:bool,dparameter:str | None=None)->NPFloatArray | tuple[NPFloatArray, DefaultMatrixType]: # type: ignore[override] # see the other implementations
+    def get_residuals_and_jacobian(self,require_jacobian:bool,dparameter:str | None=None)->"NPFloatArray | DistVector | tuple[NPFloatArray | DistVector, DefaultMatrixType]": # type: ignore[override] # see the other implementations
         nl=self.nonlinear_length_constraint
         if not self.has_imag:
             Vr,lamb=self.get_augmented_dofs().split(startindex=1)
@@ -2473,7 +2495,7 @@ class ResidualJacobianParameterDerivativeHandler(AugmentedAssemblyHandler):
     def define_augmented_dofs(self, dofs):
         pass
     
-    def get_residuals_and_jacobian(self,require_jacobian:bool,dparameter:str | None=None)->NPFloatArray | tuple[NPFloatArray, DefaultMatrixType]: # type: ignore[override] # the base's overloads narrow the return by require_jacobian; every implementation here is the general one
+    def get_residuals_and_jacobian(self,require_jacobian:bool,dparameter:str | None=None)->"NPFloatArray | DistVector | tuple[NPFloatArray | DistVector, DefaultMatrixType]": # type: ignore[override] # the base's overloads narrow the return by require_jacobian; every implementation here is the general one
         if dparameter is None:
             raise ValueError("No parameter specified")
         assm=self.start_multiassembly()
@@ -3232,16 +3254,24 @@ class NormalFormCalculator:
                 cHzeta_dot=lambda x: numpy.conj(0.5*self.Hpair(zeta,numpy.conj(x)))
                 R01=-numpy.array(self.problem.get_parameter_derivative(param))
                 u=numpy.array(self.problem.get_current_dofs()[0])
-                psi001=self.la_solve(L,-R01) # TODO: This must be checked
-                av=-self.dJdp_dot(param,zeta)
-                av = av + 2 * Hzeta_dot(psi001) # TODO: This must be checked
+                # BifurcationKit's R2 is B/2, and Hzeta_dot(x) is MINUS R2(zeta,x): Hpair contracts the
+                # Hessian of the residual, and the residual is -F. In the cubic terms of b below that
+                # sign enters twice and cancels; here it enters once. So a = <R11(zeta) + 2 R2(zeta,
+                # psi001), zeta*> is av MINUS 2*Hzeta_dot(psi001). It was a plus, which gave
+                # Re(a) = -1.5 on the Brusselator instead of the exact dRe(lambda)/dB = 1/2 -- and with it
+                # the wrong side for the orbit (psign) whenever the base state moves with the parameter.
+                psi001=self.la_solve(L,-R01)          # psi001 = -L^{-1} R01
+                av=-self.dJdp_dot(param,zeta)         # R11(zeta) = d/dp (dF/du) zeta
+                av = av - 2 * Hzeta_dot(psi001)
                 a = numpy.vdot(av, zeta_star)
             
             
                 R20 = Hzeta_dot(zeta)
                 psi200 = self.la_solve((2j*omega*M-L), R20)
+                # psi110 = -L^{-1} 2 R2(zeta, conj zeta): the 2 was missing, which made psi110 half of
+                # it. (The sign of Hzeta_dot again cancels against the one in bv1.)
                 R20 =  Hzeta_dot(czeta)
-                psi110 = self.la_solve(L, -R20)        
+                psi110 = self.la_solve(L, -2*R20)
             
                 # Third order term is a mess
                 def R3(dx1,dx2,dx3):
@@ -3264,31 +3294,20 @@ class NormalFormCalculator:
                 
                     outr =  R3(dx1r, dx2r, dx3r) - R3(dx1r, dx2i, dx3i) - R3(dx1i, dx2r, dx3i) - R3(dx1i, dx2i, dx3r)
                     outi =  R3(dx1r, dx2r, dx3i) + R3(dx1r, dx2i, dx3r) +R3(dx1i, dx2r, dx3r) - R3(dx1i, dx2i, dx3i)
-                    return (outr+1j*outi)/12
+                    # R3 = C/6, BifurcationKit's convention. It was /12, which halved the cubic term.
+                    return (outr+1j*outi)/6
 
             
             
-                # OPEN, with numbers rather than a bare TODO. Cross-checked against
-                # get_hopf_lyapunov_coefficient, which is an independent implementation of the same
-                # coefficient in Kuznetsov's invariant normalisation, ga = Re(b)/omega0 (see
-                # dev_docs/hopf_normal_form.md section 1). Measured on tests/hopf_lyapunov_worker.py:
-                #
-                #   case                     quadratic terms   ga*omega0 / b
-                #   ODE normal form, m=1,2   exactly zero      2.000000
-                #   Brusselator, A=1.5       dominant          0.99984
-                #   Brusselator, A=1.0       Re() cancels      2.2918
-                #
-                # So it is NOT one constant, and the old TODO's guess ("the quadratic terms") is at odds
-                # with the first row, where they are identically zero and b is still exactly half. Do not
-                # "fix" it by a factor: that makes row 1 right and row 2 wrong.
-                #
-                # What is NOT broken is the prediction, and that is why nothing caught this. On the ODE
-                # case the exact amplitude equation is m*rdot = mu*r + sigma*r^3, so with a unit-norm
-                # eigenvector (r = sqrt(2)*|z|) the true coefficient is 2*sigma/m while b comes out as
-                # sigma/m -- and perturbation_predictor below divides by 2*Re(b) where the normal form
-                # says Re(b), so the two errors cancel and the predicted orbit radius is exactly
-                # sqrt(-dp/sigma). Changing either alone breaks it.
-                bv1=Hzeta_dot(psi110)
+                # b = <2 R2(zeta,psi110) + 2 R2(conj zeta,psi200) + 3 R3(zeta,zeta,conj zeta), zeta*>,
+                # BifurcationKit's form of Kuznetsov's c1 = 1/2 <p, C(q,q,qb) + 2B(q,h11) + B(qb,h20)>.
+                # It used to be off by a DIFFERENT factor in each term -- 4 on B(q,h11) (a 2 missing in
+                # psi110 and another in bv1), 2 on C (R3 divided by 12), right on B(qb,h20) -- which is
+                # why its ratio to get_hopf_lyapunov_coefficient's ga*omega0 wandered from case to case
+                # (2 with no quadratic terms, 0.92 and 0.67 on the Brusselator). Now Re(b) = ga*omega0
+                # to round-off on all of them; see tests/test_hopf_normal_form.py and
+                # dev_docs/branch_switching.md.
+                bv1=2*Hzeta_dot(psi110)
                 bv2=cHzeta_dot(psi200)
                 bv3=third_order(lambda d1,d2,d3:R3(d1,d2,d3), zeta,zeta,czeta)
                 bv =  bv1 +  2*bv2 + 3 * bv3
@@ -3303,6 +3322,12 @@ class NormalFormCalculator:
                     a=a
                     b=b
                     zeta=numpy.conj(zeta)
+                    # ...and czeta with it. It was left at the old conjugate, i.e. equal to the new
+                    # zeta, so the predictor's zeta*e^{i wt} + czeta*e^{-i wt} became 2cos(wt)*zeta: a
+                    # standing oscillation through the base state instead of the orbit. Only reached
+                    # when the eigensolver returns the -i*omega member of the pair (SLEPc under MPI
+                    # does, the built-in solver does not), which is why nothing saw it.
+                    czeta=numpy.conj(zeta)
             
                 # Nontrivial solution: A*exp(I*omega_l*t) where
                 #   A**2*b + a*dp - I*omega + I*omega0=0
@@ -3330,11 +3355,10 @@ class NormalFormCalculator:
                 res["zeta"]=zeta
                 res["param_predictor"]=lambda dp : psign*abs(dp)
                 res["omega_predictor"]=lambda dp : omega+ numpy.imag(a)*dp - numpy.real(a)*numpy.imag(b)*dp/numpy.real(b) 
-                # The 2 in the denominator is not the textbook |z| = sqrt(-Re(a)*dp/Re(b)); it is the
-                # other half of the open factor recorded above, and it makes the predicted radius come
-                # out exactly right on the case where the exact orbit is known. See the block above
-                # before touching either.
-                res["perturbation_predictor"]=lambda dp,omegat: u+numpy.sqrt(numpy.abs(numpy.real(a)*dp/(2*numpy.real(b))))*numpy.real(zeta*numpy.exp(1j*omegat)+czeta*numpy.exp(-1j*omegat))
+                # The textbook amplitude |z| = sqrt(-Re(a)*dp/Re(b)). It used to divide by 2*Re(b),
+                # which compensated exactly for the halved cubic term of b on a cubic-only system and
+                # for nothing else.
+                res["perturbation_predictor"]=lambda dp,omegat: u+numpy.sqrt(numpy.abs(numpy.real(a)*dp/numpy.real(b)))*numpy.real(zeta*numpy.exp(1j*omegat)+czeta*numpy.exp(-1j*omegat))
                 return res
             
             

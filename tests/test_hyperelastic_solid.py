@@ -6,7 +6,7 @@
 #  @section LICENSE
 #
 #  pyoomph - a multi-physics finite element framework based on oomph-lib and GiNaC
-#  Copyright (C) 2021-2026  Christian Diddens, Duarte Rocha & Maxim de Wildt
+#  Copyright (C) 2021-2027  Christian Diddens, Duarte Rocha & Maxim de Wildt
 #
 #  This program is free software: you can redistribute it and/or modify
 #  it under the terms of the GNU General Public License as published by
@@ -43,7 +43,7 @@
 
 import numpy
 import pytest
-import sympy
+sympy = pytest.importorskip("sympy")  # the independent reference; not a pyoomph dependency
 from scipy.integrate import solve_ivp
 
 from pyoomph import Problem, LineMesh, RectangularQuadMesh, CuboidBrickMesh, DirichletBC

@@ -1,6 +1,6 @@
 /*================================================================================
 pyoomph - a multi-physics finite element framework based on oomph-lib and GiNaC
-Copyright (C) 2021-2026  Christian Diddens, Duarte Rocha & Maxim de Wildt
+Copyright (C) 2021-2027  Christian Diddens, Duarte Rocha & Maxim de Wildt
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -23,6 +23,8 @@ The main author may be contacted at c.diddens@utwente.nl
 #pragma once
 #include <chrono>
 #include <atomic>
+#include <cstdint>
+#include <limits>
 #include "exception.hpp"
 #include "jitbridge.h"
 #include "thread_state.hpp"
@@ -761,13 +763,30 @@ namespace pyoomph
     // returns -1), which made every element of a distributed mesh unaddressable and the state file
     // refuse to be written. Inherited from the father by refinement, so it survives adaptivity too.
     long global_root_index = -1;
-    // ... and the packed path from that root down to this element, stamped at the same moment and for
-    // the same reason. Problem::distribute() re-roots the forest at whatever the leaves are when it is
-    // called -- oomph says so itself, next to Base_mesh_element_number_plus_one: "these elements become
-    // roots on each of the processors involved in the distribution". The refinement history is gone
-    // from the tree afterwards, so a live walk answers "root, no steps" for every element and 240 of
-    // 256 addresses collide. Only a stamp taken beforehand can still say where an element sits.
-    long global_root_path = -1;
+    // ... and the path from that root down to this element, stamped at the same moment and for the same
+    // reason. Problem::distribute() re-roots the forest at whatever the leaves are when it is called --
+    // oomph says so itself, next to Base_mesh_element_number_plus_one: "these elements become roots on
+    // each of the processors involved in the distribution". The refinement history is gone from the
+    // tree afterwards, so a live walk answers "root, no steps" for every element and 240 of 256
+    // addresses collide. Only a stamp taken beforehand can still say where an element sits.
+    //
+    // One entry per level, root -> leaf: the index of the element among its father's sons. Kept as the
+    // digits rather than packed into one integer, because any packing caps the depth - 15 levels at
+    // 4 bits per level in an int64, and 7 levels where long is 32 bit (Windows), which is where
+    // cantilever.py overflowed. Simulations are refined 20+ levels deep. Only the state file packs them,
+    // in as many words as the deepest element needs (Mesh::pack_structural_path).
+    std::vector<unsigned char> global_root_path;
+    bool global_root_path_stamped = false;
+    // The packing of a structural path into words (see Mesh::pack_structural_path): each word is
+    // 1 followed by up to TREE_PATH_LEVELS_PER_WORD digits, son s stored as s + 1, in base 16, i.e.
+    // word = father_word * BASE + (son + 1). Base 16, i.e. 4 bits per level, because a pyramid has TEN
+    // sons (the red split) and the 3 bits that sufficed for an octree let sons 8 and 9 of one father
+    // collide with sons 0 and 1 of the next. A path of at most 15 levels is a single word, exactly the
+    // packed path of format 0.1.7; an empty word is 1. A state file before format 0.1.7 holds base-8
+    // paths; meshstate.py re-encodes them on load.
+    static const std::int64_t TREE_PATH_BASE = 16;
+    static const int TREE_PATH_MAX_SONS = 15;
+    static const unsigned TREE_PATH_LEVELS_PER_WORD = 15;
     // Transient (per tesselated-numpy pass, cleared by Mesh::to_numpy / get_num_numpy_elemental_indices):
     // for each finer-neighbour hanging node registered on THIS element, its LOCAL coordinate in this element,
     // computed TOPOLOGICALLY by the finer neighbour from the tree neighbour finder (no physical geometry, no
@@ -1433,15 +1452,37 @@ namespace pyoomph
     // Whether get_nodal_s_in_father() will actually answer, asked WITHOUT provoking the throw above.
     // Default false, paired with the default that throws: a shape that implements neither is
     // consistent, and a shape that implements the map overrides both. Getting that pairing wrong the
-    // safe way round costs a fallback, never a wrong coordinate.
+    // safe way round leaves a node without an interface id, which the coupling then reports by name -
+    // never a wrong coordinate.
     //
-    // It exists because refusing is legitimate here and two shapes do refuse: wedges and pyramids
-    // have no son->father map at all, and a TETRAHEDRON refuses when its father is a PYRAMID, since
-    // the mixed red split is not the 1->8 tet map (see tet3d_nodal_s_in_father). That is why the
-    // predicate is dynamic rather than a per-class constant. Callers that can degrade must ask first:
-    // Mesh::assign_interface_topological_ids() did not, so refining any wedge or pyramid mesh aborted
-    // the whole run inside actions_after_adapt() with a bare "Implement".
+    // Every refineable bulk shape implements the map; the only refusal left is an element without a
+    // father. Callers that can degrade must still ask first.
     virtual bool can_report_nodal_s_in_father() const { return false; }
+    // get_nodal_s_in_father() if can_report_nodal_s_in_father(), else false - the non-throwing form.
+    bool son_node_s_in_father(const unsigned int &l, oomph::Vector<double> &sfather);
+    // The son -> father map of the two splits that are not a single-shape tree map: any son of a PYRAMID
+    // (its six sub-pyramids and four tets, the red split) and a WEDGE son of a wedge. Both take it from the
+    // son_vertices_in_father tables and C1 son shapes their build() places the nodes with, so a node's
+    // father coordinate is exactly where it was created; the pyramid apex is special-cased as there.
+    // False if this element is neither. Backs get_nodal_s_in_father() of wedges, pyramids and pyramid-tets.
+    bool mixed_split_nodal_s_in_father(const unsigned int &l, oomph::Vector<double> &sfather);
+    bool has_mixed_split_father() const;
+    // The son -> father local map s_father = A s_son + c, least-squares fitted through all son nodes.
+    // Every isotropic split implemented here is affine, so the fit is exact; false if it is not (max
+    // residual above 1e-9) or if son_node_s_in_father() cannot answer. A is row-major dim x dim.
+    bool son_to_father_affine_map(std::vector<double> &A, std::vector<double> &c);
+    // Whether this element and its father hold their DL/D0 data in a tensor tree whose restriction
+    // formulas in further_build()/rebuild_from_sons() apply (lines, and quads/bricks under a quad/octree).
+    // Everything else - triangles, tets, wedges, pyramids, a brick of a mixed forest - goes through the
+    // affine map above.
+    bool discontinuous_data_uses_tensor_tree_transfer(const BulkElementBase *father) const;
+    // Split: the DL data `iindex` at history level t of this son, fitted at the son's nodes to the father's
+    // field through the affine map (A, c). Exact, since both bases and the map are affine.
+    void set_DL_from_father_affine(BulkElementBase *father, unsigned iindex, unsigned t, const std::vector<double> &A, const std::vector<double> &c);
+    // Merge: the DL/D0 data of this father at history level t as the L2 projection of its sons' fields,
+    // integrated with each son's own scheme in the reference measure. Exact for a field the father can
+    // represent, and it conserves the integral (the constant is in every DL basis).
+    void set_discontinuous_data_from_sons_projection(unsigned t);
     // Inverse of the above for a SIMPLEX son of a simplex father: given a father-local coordinate,
     // returns this son's own local coordinate for the same point, or false if the point lies
     // outside this son. See the .cpp; used by restore_orphaned_interior_nodes.
@@ -1718,13 +1759,19 @@ namespace pyoomph
     // Must be implemented per concrete Interface*Element* subclass (the matching logic - which
     // permutations of nodes to try - depends on the face's geometric shape).
     virtual void analyze_opposite_orientation(const std::vector<double> & ) { throw_runtime_error("Implement"); }
+  public:
     // How far a vertex node of this side is from a candidate vertex on the opposite side, as the
-    // squared distance the permutation search minimises. TOPOLOGICAL when both nodes carry a
-    // cross-domain identity and the connection is coincident: 0 for the same node, 1 for a different
-    // one. The geometric answer is no longer a reliable one at a mixed-order interface -- a C2 side's
-    // interface is a quadratic curve where a C1 side's is the chord, so the two sides' vertices are
-    // genuinely apart and the nearest miss is not a match. See pyoomph::Node::interface_topological_id.
+    // squared distance the permutation search minimises. TOPOLOGICAL whenever the connection is
+    // coincident: 0 for the same node, 1 for a different one, and an error if either lacks an id.
+    // Positions only for a periodic (offset) pair. The geometric answer is not a reliable one at a
+    // mixed-order interface -- a C2 side's interface is a quadratic curve where a C1 side's is the
+    // chord, so the two sides' vertices are genuinely apart and the nearest miss is not a match. See
+    // pyoomph::Node::interface_topological_id. Public for the quad-face orientation analyser.
     static double vertex_match_distance2(oomph::Node *a, oomph::Node *b, const std::vector<double> &offset);
+    // Raises, naming the node, if n carries no cross-domain topological identity.
+    static void require_interface_topological_id(oomph::Node *n);
+
+  protected:
     // Adds the discontinuous-Galerkin (DG) field data of the attached bulk element as external data
     // of this interface element, so generated interface code can access DG fields of the bulk domain.
     virtual void add_DG_external_data();

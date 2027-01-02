@@ -1,6 +1,6 @@
 /*================================================================================
 pyoomph - a multi-physics finite element framework based on oomph-lib and GiNaC
-Copyright (C) 2021-2026  Christian Diddens, Duarte Rocha & Maxim de Wildt
+Copyright (C) 2021-2027  Christian Diddens, Duarte Rocha & Maxim de Wildt
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -89,10 +89,6 @@ namespace pyoomph
 	protected:
 		// See has_complete_interface_topological_ids().
 		bool interface_topological_ids_complete = false;
-		// (nnode, nelement) at the last completed sweep. Nodes are only ever created by generation or by
-		// refinement, both of which change these, so an unchanged pair means there is nothing to do --
-		// which matters because pair_is_topological() asks once per pair per repair round.
-		unsigned long topo_ids_at_nnode = 0, topo_ids_at_nelement = 0;
 
 		Problem *problem; // Owning Problem (non-owning pointer)
 		std::string domainname; // Name of the domain this mesh represents, e.g. as used in the Python interface
@@ -379,25 +375,42 @@ namespace pyoomph
 		// performed, halo elements included). Sets interface_topological_ids_complete.
 		void assign_interface_topological_ids();
 		// Did the last assign_interface_topological_ids() reach every node of this mesh? False means
-		// something was created outside the two routes above, and the interface machinery must then fall
-		// back to matching by position rather than silently compare an unset id.
+		// something was created outside the two routes above. Diagnostic only: a coincident interface is
+		// always matched topologically, and an interface node without an id raises there.
 		bool has_complete_interface_topological_ids() const { return interface_topological_ids_complete; }
 
 		// --- Partition-independent addressing, for state files (dev_docs/distributed_state_files.md) ---
 		void assign_global_base_element_indices();            // number the roots; must run before distribute()
-		std::vector<long> get_element_structural_keys();      // (root index, packed tree path) per element
+		// Forget this mesh's halo/haloed/shared lookup scheme. oomph's Mesh::distribute() APPENDS to it
+		// and only clears it when pruning, so a mesh that goes into a second distribute() without
+		// having been rebuilt (an ODE mesh in Problem.load_balance()) would carry the first one's lists
+		// alongside the new ones.
+		void clear_halo_lookup_schemes()
+		{
+#ifdef OOMPH_HAS_MPI
+			Root_halo_element_pt.clear();
+			Root_haloed_element_pt.clear();
+			Halo_node_pt.clear();
+			Haloed_node_pt.clear();
+			Shared_node_pt.clear();
+#endif
+		}
+		std::vector<std::int64_t> get_element_structural_keys(unsigned width = 0);
+		unsigned get_structural_path_depth(); // levels of the deepest element's path
+		static unsigned structural_key_width(unsigned depth); // key words a path of that depth needs
+		static void pack_structural_path(const std::vector<unsigned char> &digits, unsigned width, std::vector<std::int64_t> &out);
+		// get_element_structural_keys: (root index, path packed into `width` words) per element; 0 = as wide as needed here
 		// Order two elements the same way on every rank: by root index, then by the refinement path
 		// read root->leaf. <0 if a comes first, >0 if b does, 0 if it cannot be decided (the base
 		// indices have not been assigned yet, i.e. before the initial distribution). Callers then fall
 		// back to local element order, which is the same order while the mesh is still whole.
 		static int compare_structural_order(oomph::GeneralisedElement *a, oomph::GeneralisedElement *b);
-		// (root global_base_index, packed refinement path) of a single element, as
-		// get_element_structural_keys() reports them. False, leaving the outputs untouched, when the base
-		// indices have not been assigned. Packed rather than digit-wise because callers of this one need
-		// EQUALITY across ranks, not the preorder that compare_structural_order() has to reproduce.
-		static bool element_structural_key(oomph::GeneralisedElement *e, long &root_index, long &path);
+		// (root global_base_index, refinement path as son indices root -> leaf) of a single element, as
+		// get_element_structural_keys() reports them before packing. False, leaving the outputs
+		// untouched, when the base indices have not been assigned.
+		static bool element_structural_key(oomph::GeneralisedElement *e, std::int64_t &root_index, std::vector<unsigned char> &path);
 		// Refinement trees of all roots held here, ascending: preorder son counts (0 = leaf), concatenated
-		void get_all_refinement_signatures(std::vector<long> &roots, std::vector<int> &lengths, std::vector<int> &data);
+		void get_all_refinement_signatures(std::vector<std::int64_t> &roots, std::vector<int> &lengths, std::vector<int> &data);
 		std::vector<int> get_element_node_indices(unsigned &stride); // nelement x stride, -1 padded
 		void save_nodal_state(std::vector<double> &data, std::vector<int> &lengths);      // node_pt order
 		void load_nodal_state(const std::vector<double> &data, const std::vector<int> &lengths);
@@ -679,7 +692,8 @@ namespace pyoomph
 		// (Problem::setup_interior_facet_halo_scheme), which is what makes a state file written on one
 		// partition readable on another.
 		// -1,-1,-1 for an element whose bulk key is not available (before the base indices are assigned).
-		std::vector<long> get_interface_element_structural_keys();
+		std::vector<std::int64_t> get_interface_element_structural_keys(unsigned width = 0);
+		unsigned get_structural_path_depth();
 		const std::vector<unsigned> &get_discontinuous_unrestored_elements() const { return discontinuous_unrestored_elements; }
 		// Unpin/null out dofs on this interface that must not be treated as independent (e.g. because they are
 		// algebraically slaved to the bulk mesh across the interface).
@@ -714,8 +728,9 @@ namespace pyoomph
 		// a periodic domain) by nearest-neighbor lookup via a KD-tree, populating opposite_interior_facets etc.
 		virtual void connect_interface_elements_by_kdtree(InterfaceMesh *other);
 		// The same pairing on the cross-domain topological node identity rather than on the positions.
-		// Used by connect_interface_elements_by_kdtree whenever both sides carry a complete set of ids and
-		// the connection is coincident; see pyoomph::Node::interface_topological_id.
+		// Used by connect_interface_elements_by_kdtree for every coincident connection (a node without an
+		// id is an error there); only a translated/periodic pair keeps the positions. See
+		// pyoomph::Node::interface_topological_id.
 		virtual void connect_interface_elements_topologically(InterfaceMesh *other);
 		unsigned get_nodal_dimension() override;
 		int get_element_dimension() override;
